@@ -599,20 +599,33 @@ std::vector<Tensor *> ModelBase::get_layer_tensors(const LayerWeights &lw){
     return ts;
 };
 
-Tensor * ModelBase::append_kv(Graph &g, Tensor *current, const Tensor &writable, const Tensor &readable)const{
+Tensor * ModelBase::append_kv(Graph &g, Tensor *current, const KVLayerAccess &access, bool values)const{
     // ----- 创建写缓存节点 ------
     // 复制 Tensor 描述；data 仍指向 Storage 管理的缓存内存
-    auto write = std::make_unique<Tensor>(writable);
+    auto range_view = [&](const std::vector<KVSegmentView> &segments, size_t count)
+    {
+        if (segments.empty() || (segments.size() > 1 && !access.pages))
+            throw std::logic_error("KV range requires a readable storage layout");
+        auto view = std::make_unique<Tensor>(segments.front().view);
+        view->dims[2] = count;                                          // todo
+        view->strides[3] = view->strides[2] * count;
+        return view;
+    };
+    const auto &writable = values ? access.writable.v : access.writable.k;
+    auto write = range_view(writable, access.n_new);
+    KVWriteParams params{access.pages.get(), writable.front().token_begin, values};
+    static_assert(sizeof(params) <= sizeof(write->op_params));
+    std::memcpy(write->op_params, &params, sizeof(params));
     write->name = current->name + "_cache_write";
-    write->op = OperationType::GGML_OP_CPY;
+    write->op = access.pages ? OperationType::GGML_OP_CPY_QUEST : OperationType::GGML_OP_CPY;
     write->src.fill(nullptr);
     write->src[0] = current;
-    write->pinned = true;   // 因为原先的kvcache已经是传输到对应的backend了，前面拷贝构造的时候已经确定了，所以这里为true是对的
+    write->pinned = true; // 因为原先的kvcache已经是传输到对应的backend了，前面拷贝构造的时候已经确定了，所以这里为true是对的
 
     Tensor *write_node = g.add_node(std::move(write));
 
     // ----- 创建写入完成后的完整缓存视图 ------
-    auto full = std::make_unique<Tensor>(readable);
+    auto full = range_view(values ? access.readable.v : access.readable.k, access.n_past + access.n_new);
     full->name = current->name + "_cache_full";
     full->op = OperationType::GGML_OP_VIEW;
     full->src.fill(nullptr);
