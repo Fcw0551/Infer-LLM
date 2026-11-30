@@ -164,6 +164,18 @@ Tensor *OpFactory::flash_attn(Graph &g, Tensor *q, Tensor *k, Tensor *v, const A
     return result;
 }
 
+Tensor *OpFactory::flash_attn_quest(Graph &g, Tensor *q, Tensor *k, Tensor *v, const AttnParams &p, std::string_view name){
+    Tensor *result = create_tensor(g, name, q->dataType, {v->dims[0], q->dims[1], q->dims[2], q->dims[3]});
+    result->op = OperationType::GGML_OP_FLASH_ATTN_QUEST;
+    result->tensorRole = TensorRole::TENSOR_ROLE_ACTIVATION;
+    result->src[0] = q;
+    result->src[1] = k;
+    result->src[2] = v;
+    static_assert(sizeof(p) <= sizeof(result->op_params));
+    std::memcpy(&result->op_params[0], &p, sizeof(p));
+    return result;
+}
+
 // 索引
 // table: [n_embd, n_vocab], indices: [n_tokens] → out: [n_embd, n_tokens]
 //Tensor *OpFactory::get_rows(Graph &g, Tensor *table, Tensor *indices);
