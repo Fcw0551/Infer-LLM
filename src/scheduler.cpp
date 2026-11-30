@@ -44,8 +44,10 @@ std::expected<void, std::error_code> Scheduler::split_graph(Graph &g){
         if(node->backend){
             continue;
         }
-        // ROPE / FLASH_ATTN_EXT 不按权重选 backend（freqs/sinks 太小，按它选会选错设备）
-        if(node->op==OperationType::GGML_OP_ROPE || node->op==OperationType::GGML_OP_FLASH_ATTN_EXT){
+        // ROPE / FLASH_ATTN_EXT / FLASH_ATTN_QUEST 不按权重选 backend（freqs/sinks 太小，按它选会选错设备）
+        if(node->op==OperationType::GGML_OP_ROPE ||
+           node->op==OperationType::GGML_OP_FLASH_ATTN_EXT ||
+           node->op==OperationType::GGML_OP_FLASH_ATTN_QUEST){
             continue;
         }
         // 只拿第一个权重 src 当锚点，命中后立即结束该节点的 src 扫描
