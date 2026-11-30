@@ -68,6 +68,8 @@ public:
 protected:
     // 内部扩展点：连续/分页只决定 token 位置如何映射到存储对象 (lookup的意思就是把要找的storageID 先找出来)
     virtual std::expected<KVMapping, std::error_code> lookup(SequenceId id, std::size_t layer, TokenRange range) const = 0;
+    // 可选扩展点：派生类（如 BlockKVStrategy）在对象获取完成后附加分页视图
+    virtual std::expected<void, std::error_code> attach_layer_view(SequenceId, std::size_t, const KVMapping&, std::span<const StorageId>, KVLayerAccess&) { return {}; }
     std::expected<KVRangeAccess, std::error_code> make_KVRangeAccess(const KVMapping& mapping, TokenRange range, std::size_t layer,
                                                                     std::unordered_map<StorageId, KVStorageObject>& objects, KVLayerAccess& access);
 protected:

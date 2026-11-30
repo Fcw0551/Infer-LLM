@@ -48,24 +48,14 @@ std::expected<KVLayerAccess, std::error_code> KVStrategy::acquire_layer(Sequence
         }
         access.readable = std::move(*readable);
         access.writable = std::move(*writable);
-        if (!objects.empty() && objects.begin()->second.block_pool) {
-            // K and V share one object per segment. The read range covers the whole
-            // prefix, so its acquisition order is the logical page order.
-            if (access._storage_ids.size() != read_mapping->k.size() || read_mapping->v.size() != read_mapping->k.size()) {
+        if (!objects.empty()) {
+            auto attached = attach_layer_view(id, layer, *read_mapping, access._storage_ids, access);
+            if (!attached) {
                 release_layer(access);
-                return std::unexpected(std::make_error_code(std::errc::invalid_argument));
+                return std::unexpected(attached.error());
             }
-            for (size_t i=0; i<access._storage_ids.size(); ++i) {
-                if (access._storage_ids[i] != read_mapping->k[i].storage_id || access._storage_ids[i] != read_mapping->v[i].storage_id) {
-                    release_layer(access);
-                    return std::unexpected(std::make_error_code(std::errc::invalid_argument));
-                }
-            }
-            access.pages = std::make_unique<KVPageTableView>(KVPageTableView{
-                 access._storage_ids, _cfg.block_tokens, _cfg.max_tokens_per_sequence, id,
-                _cfg.tokens_per_head, _cfg.layers, _cfg.prefetch, objects.begin()->second.block_pool});
+            access.backend = objects.begin()->second.backend;
         }
-        if (!objects.empty()) access.backend = objects.begin()->second.backend;
         return access;
     } catch (...) {
         release_layer(access);
