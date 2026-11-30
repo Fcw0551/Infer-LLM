@@ -10,8 +10,20 @@
 #include "../include/kvcache/KVStorages/naiveKVStorage.hpp"
 #include "../include/scheduler.hpp"
 #include "../include/sampler.hpp"
+#include "kvcache/KVStorages/cudaCacheKVStorage.hpp"
+#include "kvcache/KVStrategys/blockKVStrategy.hpp"
 #include <cuda_runtime_api.h>
-int main(){
+int main(int argc, char** argv){
+    //--kv=resident     默认模式，KV 全量常驻 GPU
+    //--kv=demand 	    CPU 按块保存 KV，GPU 按需加载 Quest 选中的块，全局 LRU 驱逐
+    // --kv=prefetch    在相同块池上，提前加载同层上一 token 选中的完整块
+    const std::string_view kv_mode = argc >= 2 ? argv[1] : "--kv=resident";
+    std::string disk_dir;
+    if (argc == 3 && std::string_view(argv[2]).starts_with("--kv-disk-dir=")) disk_dir=argv[2]+14;
+    if ((argc == 3 && (disk_dir.empty() || kv_mode == "--kv=resident")) || argc > 3 || (kv_mode != "--kv=resident" && kv_mode != "--kv=demand" && kv_mode != "--kv=prefetch")) {
+        std::cerr << "usage: inferllm_main [--kv=resident|--kv=demand|--kv=prefetch] [--kv-disk-dir=DIR]\n";
+        return 1;
+    }
     // ----------------------------- 后端模块 --------------------------------------------
     // 注册后端
     register_all_backends();
@@ -173,9 +185,29 @@ int main(){
     KVCacheConfig kv_config{
         .layers = *n_layers,
         .max_tokens_per_sequence = context_limit,
-        .block_tokens = 0,
+        .block_tokens = kv_mode == "--kv=resident" ? 0u : 64u, // 这里是配置了每个block是64的配置
     };
-    KVCacheManager kv_manager(std::make_unique<ContiguousKVStrategy>(std::make_unique<NaiveKVStorage>()));
+    std::unique_ptr<KVStrategy> strategy;
+    // 常驻模式
+    if (kv_mode == "--kv=resident") 
+        strategy = std::make_unique<ContiguousKVStrategy>(std::make_unique<NaiveKVStorage>());
+    else {
+#ifdef INFERLLM_CUDA_BLOCK_KV
+        // 分块模式：通过 KVEvictionPolicy + KVPrefetchPolicy 统一注入策略
+        std::unique_ptr<KVPrefetchPolicy> prefetch_policy = kv_mode == "--kv=prefetch"
+                ? std::unique_ptr<KVPrefetchPolicy>(std::make_unique<NextAccessKVPrefetchPolicy>())
+                : std::unique_ptr<KVPrefetchPolicy>(std::make_unique<NoKVPrefetchPolicy>());
+        
+        strategy = std::make_unique<BlockKVStrategy>(std::make_unique<CudaCacheKVStorage>(
+            CudaCacheKVStorageConfig{.host_backend=cpu_backend.get(), .disk_directory=disk_dir},
+            std::make_unique<LRUKVEvictionPolicy>(),
+            std::move(prefetch_policy)));       // 底层 CudaCacheKVStorage 通过 Backend 分配内存并管理对象与策略
+#else
+        std::cerr << "CUDA block KV requires a CUDA build\n";
+        return 1;
+#endif
+    }
+    KVCacheManager kv_manager(std::move(strategy));
     if (auto r = kv_manager.init(kv_layers, kv_backends, kv_config); !r){
         std::cerr << "KV 缓存初始化失败：" << r.error().message() << '\n';
         return 1;
