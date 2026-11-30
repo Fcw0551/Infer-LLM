@@ -5,6 +5,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <memory>
+#include "kv_page_view.hpp"
 #include <vector>
 #include <unordered_map>
 #include <cassert>
@@ -45,6 +47,7 @@ struct KVCacheConfig{
 
     // 物理起始地址对齐（SIMD / CUDA 友好）
     std::size_t alignment = 256;
+    int tokens_per_head = 2048;         // Quest 单 query head 的 token 预算
 };
 
 // token 位置区间 [begin, begin + count)
@@ -72,6 +75,7 @@ struct KVMapping
 {
     std::vector<KVSlice> k;
     std::vector<KVSlice> v;
+    std::size_t page_tokens = 0; // 连续映射为 0，分页映射由策略指定页宽
 };
 
 
@@ -103,6 +107,7 @@ public:
     KVLayerAccess(KVLayerAccess &&other) noexcept
         : _storage_ids(std::move(other._storage_ids)),
           _owner(std::exchange(other._owner, nullptr)),
+          pages(std::move(other.pages)),
           backend(std::exchange(other.backend, nullptr)),
           n_past(std::exchange(other.n_past, 0)),
           n_new(std::exchange(other.n_new, 0)),
@@ -121,6 +126,8 @@ public:
 
     // 计算完成后必须显式调用同一 Manager/Strategy 的 release_layer。
     // release_layer 后视图失效；失败和取消路径也必须归还。
+    // 图节点借用此页表。移动 KVLayerAccess 时保持页表地址稳定。
+    std::unique_ptr<KVPageTableView> pages;
     Backend *backend = nullptr;
 
     std::size_t n_past = 0;

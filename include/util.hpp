@@ -194,6 +194,10 @@ enum class OperationType:uint32_t {
 
         GGML_OP_GLU,
 
+        // Quest 分页 KV 专用算子（与传统全量 CPY / FLASH_ATTN_EXT 隔离）
+        GGML_OP_CPY_QUEST,
+        GGML_OP_FLASH_ATTN_QUEST,
+
         GGML_OP_COUNT,
 };
  enum class OperationType_unary_op: uint32_t {

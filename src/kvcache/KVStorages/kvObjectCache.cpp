@@ -1,0 +1,455 @@
+#ifdef INFERLLM_WITH_CUDA
+// 跨层共享 GPU 对象缓存实现（与 include/kvcache/KVStorages/kvObjectCache.hpp 一一对应）
+#include "../../../include/kvcache/KVStorages/kvObjectCache.hpp"
+#include <limits>
+
+namespace CUDA_F32
+{
+    // 统一更新 objects 中的 Backing 并精确维护 host_bytes（避免 CPU 字节统计漂移）
+    void ObjectCache::set_backing(Backing &dst, Backing next) noexcept{
+        const bool was_host = dst.k != nullptr && !dst.is_disk;
+        const bool is_host = next.k != nullptr && !next.is_disk;
+        if (was_host && !is_host)
+            host_bytes -= slot_bytes();
+        else if (!was_host && is_host)
+            host_bytes += slot_bytes();
+        dst = next;
+    }
+
+    // ---------------- 1. 建池与销毁（首次 alloc 建池 → 析构释放） ----------------
+
+    // 创建缓存对象并一次性切分 GPU 槽位大数组与异步复制流
+    std::unique_ptr<ObjectCache> ObjectCache::create(size_t bytes, size_t slot_elements, MemoryAllocator device_alloc, MemoryAllocator host_alloc,
+                                                     KVInclusionMode inclusion, const KVEvictionPolicy *eviction,
+                                                     const KVPrefetchPolicy *prefetch){
+        std::unique_ptr<ObjectCache> pool(new ObjectCache{
+            .byte_limit = bytes,                // 能够用多少上限字节
+            .allocator = device_alloc,
+            .host_allocator = host_alloc,
+            .inclusion = inclusion,
+            .eviction = eviction,
+            .prefetch = prefetch,
+        });
+        try
+        {
+            pool->init_slots(slot_elements);
+            return pool;
+        }
+        catch (...)
+        {
+            return nullptr;
+        }
+    }
+
+    // 按总字节上限与单槽元素数 elements 一次性初始化 GPU 槽位大数组与异步复制流（仅建池时调用一次）
+    void ObjectCache::init_slots(size_t elements){
+        if (!elements || elements > std::numeric_limits<size_t>::max() / (2 * sizeof(float)))
+            throw cudaErrorInvalidValue;
+        const size_t count = byte_limit / (2 * sizeof(float) * elements);   // 计算可以开多少个槽位 TODO：直接用float了
+        if (!count)
+            throw cudaErrorMemoryAllocation;
+        // 创建独立异步复制流，不会与默认流同步
+        checked(cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking));
+        // 一次性申请 GPU 连续槽位大数组（keys_ptr + values_ptr）
+        const size_t total_bytes = count * elements * sizeof(float);
+        if (allocator.alloc){
+            // TODO     Key 和 value 分开申请了
+            keys_ptr = static_cast<float *>(allocator.alloc(allocator.ctx, total_bytes));
+            values_ptr = keys_ptr ? static_cast<float *>(allocator.alloc(allocator.ctx, total_bytes)) : nullptr;
+            if (!keys_ptr || !values_ptr){
+                release_kv_buffers();
+                throw cudaErrorMemoryAllocation;
+            }
+        }
+        else{
+            // TODO，是否有多设备的隐患呢？没有指定device id
+            checked(cudaMalloc(reinterpret_cast<void **>(&keys_ptr), total_bytes));
+            if (auto st = cudaMalloc(reinterpret_cast<void **>(&values_ptr), total_bytes); st != cudaSuccess){
+                release_kv_buffers();
+                throw st;
+            }
+        }
+        slots.assign(count, {});    // 初始化槽位
+        slot_elements = elements;   // 初始化一个槽的元素个数
+    }
+
+    // 释放 GPU 连续槽位大数组（走注入的 CUDABackend::free(KVCACHE)）
+    void ObjectCache::release_kv_buffers() noexcept{
+        if (keys_ptr){
+            if (allocator.free)
+                allocator.free(allocator.ctx, keys_ptr);
+            else
+                cudaFree(keys_ptr);
+            keys_ptr = nullptr;
+        }
+        if (values_ptr){
+            if (allocator.free)
+                allocator.free(allocator.ctx, values_ptr);
+            else
+                cudaFree(values_ptr);
+            values_ptr = nullptr;
+        }
+    }
+
+    ObjectCache::~ObjectCache()
+    {
+        if (copy_stream)
+        {
+            cudaStreamSynchronize(copy_stream);
+            cudaStreamDestroy(copy_stream);
+        }
+        release_kv_buffers();
+    }
+
+    // ---------------- 2. 对象登记 / 首次 GPU 开槽及其子函数（register_gpu_object → select_eviction_slot → writeback_slot → alloc/free_host_buf） ----------------
+
+    // 【首次】 直接在 GPU 槽位开辟对象（供 first_alloc=LayerBackend 调用，不预先申请 CPU 锁页内存）
+    bool ObjectCache::register_gpu_object(Id id, void **out_k, void **out_v) noexcept{
+        try{
+            if (slots.empty() || !slot_elements)
+                return false;
+            int index = -1;
+            // 先扫 slots 找空槽位
+            for (int i = 0; i < static_cast<int>(slots.size()); ++i){
+                // 如果是空槽（即id==0的），记录一下i
+                if (!slots[i].id){
+                    index = i;
+                    break;
+                }
+            }
+            // 如果 i<0 说明没找到空槽
+            if (index < 0){
+                // 按照驱逐策略把一个空槽踢出去
+                static const std::set<Id> empty_pinned;
+                index = select_eviction_slot(empty_pinned);
+            }
+            // 如果还是小于0，还是没有空位置能够让出来，交给上层处理
+            if (index < 0)
+                return false;
+
+            // 槽位
+            if (slots[index].id){
+                // 如果只有gpu常驻，那就写回cpu
+                if (slots[index].exclusive_owner)
+                    writeback_slot(index);
+                resident.erase(slots[index].id);
+            }
+            // 更新信息即可
+            const auto now = ++clock;
+            const auto adm = ++admit_clock;
+            objects.emplace(id, Backing{nullptr, nullptr, false, now, adm});
+            slots[index] = Slot{id, 0, 0, 0, now, adm, true}; // 首次所以为true
+            resident.emplace(id, index);
+            *out_k = keys_ptr + size_t(index) * slot_elements;
+            *out_v = values_ptr + size_t(index) * slot_elements;
+            return true;
+        }
+        catch (...){
+            return false;
+        }
+    }
+
+    // 只把 CPU 地址登记到 objects 表
+    void ObjectCache::register_host_object(Id id, void *k, void *v){
+        const auto now = ++clock;
+        const auto adm = ++admit_clock;
+        auto it = objects.emplace(id, Backing{}).first;
+        set_backing(it->second, Backing{static_cast<float *>(k), static_cast<float *>(v), false, now, adm});
+    }
+
+    // 槽位满时构造非 pinned 候选快照，委托注入的 KVEvictionPolicy 选择淘汰槽位
+    int ObjectCache::select_eviction_slot(const std::set<Id> &pinned) const{
+
+        // // Storage 提供的只读快照；策略不接触 backend、内存地址或使用计数
+        // // candidates 已按目标设备过滤，且均可安全驱逐
+        // struct KVEvictionCandidate
+        // {
+        //     StorageId id = kInvalidStorageId;
+        //     std::size_t resident_bytes = 0;
+        //     std::size_t writeback_bytes = 0;
+        //     std::uint64_t last_access_order = 0;
+        //     std::uint64_t admission_order = 0;
+        // };
+
+        // 如果有驱逐策略
+        if (eviction){
+            // 创建一个候选者数组先
+            std::vector<KVEvictionCandidate> candidates;
+            candidates.reserve(slots.size());
+            const std::size_t slot_bytes = 2 * sizeof(float) * slot_elements; //计算单槽总字节数（包含kv）
+
+            // 挑选候选者
+            for (const auto &slot : slots){
+                // 不是空槽，且没有被pinned
+                if (slot.id && !pinned.contains(slot.id)){
+                    candidates.push_back(KVEvictionCandidate{
+                        .id = slot.id,
+                        .resident_bytes = slot_bytes,
+                        .writeback_bytes = slot.exclusive_owner ? slot_bytes : 0, // 唯一副本需写回，有备份则为 0
+                        .last_access_order = slot.touched,
+                        .admission_order = slot.admitted,
+                    });
+                }
+            }
+            // 把候选者传入给驱逐策略，挑选出来一个
+            if (auto victim = eviction->select_victim(candidates)){
+                auto it = resident.find(*victim);
+                if (it != resident.end())
+                    return it->second;  // 返回槽位下标
+            }
+            return -1;
+        }
+        // 未注入策略时兜底使用最简 LRU
+        int index = -1;
+        for (int i = 0; i < static_cast<int>(slots.size()); ++i)
+        {
+            const auto &slot = slots[i];
+            if (!pinned.contains(slot.id) && (index < 0 || slot.touched < slots[index].touched))
+                index = i;
+        }
+        return index;
+    }
+
+    // 将仅驻留 GPU 的 exclusive_owner 槽位写回 CPU 锁页内存（驱逐或 persist 落盘前调用）
+    void ObjectCache::writeback_slot(int index){
+        // 先找到对应的槽位
+        auto &slot = slots[index];
+        // 检查是否要写回，exclusive_owner=true的时候只有gpu才有
+        if (!slot.id || !slot.exclusive_owner)
+            return;
+        // 找到当前是否有后备地址
+        auto &source = objects.at(slot.id);
+        const size_t half_bytes = slot_elements * sizeof(float);
+        // 申请 cpu 锁页内存 此时是一份完整64token kkkk……vvvv……
+        void *buf = alloc_host_buf(2 * half_bytes);
+        auto *k = static_cast<float *>(buf);
+        auto *v = k + slot_elements;
+
+        // 仅当槽位内已有写入数据时才做 D2H 拷贝；空槽位直接挂好 CPU 缓冲区即可
+        if (slot.valid_k > 0 || slot.valid_v > 0 || slot.valid > 0){
+            // 计算槽位的起始位置
+            const size_t src = size_t(index) * slot_elements;
+            checked(cudaMemcpyAsync(k, keys_ptr + src, half_bytes, cudaMemcpyDeviceToHost, copy_stream));
+            checked(cudaMemcpyAsync(v, values_ptr + src, half_bytes, cudaMemcpyDeviceToHost, copy_stream));
+            checked(cudaStreamSynchronize(copy_stream));
+        }
+        set_backing(source, Backing{k, v, false, slot.touched, ++admit_clock});
+        slot.exclusive_owner = false;
+    }
+
+    // 通过注入的 CPUBackend::alloc_pinned 申请页锁定主机内存
+    void *ObjectCache::alloc_host_buf(size_t bytes){
+        if (host_allocator.alloc)
+        {
+            void *p = host_allocator.alloc(host_allocator.ctx, bytes);
+            if (!p)
+                throw cudaErrorMemoryAllocation;
+            return p;
+        }
+        void *p = nullptr;
+        checked(cudaHostAlloc(&p, bytes, cudaHostAllocDefault));
+        return p;
+    }
+
+    void ObjectCache::free_host_buf(void *p) noexcept{
+        if (!p)
+            return;
+        if (host_allocator.free)
+            host_allocator.free(host_allocator.ctx, p);
+        else
+            cudaFreeHost(p);
+    }
+
+    // ---------------- 3. 运行期按需加载与投机预取（load → run_prefetch） ----------------
+
+    // 将指定 StorageId 的前 tokens 个 token 加载进 GPU 槽位（pinned 集合内对象本次禁止驱逐）
+    // speculative=false 表示真实按需加载；true 表示后台投机预取
+    void ObjectCache::load(Id id, int tokens, int width, const std::set<Id> &pinned, bool speculative){
+        auto found = resident.find(id);
+        int index = -1;
+        if (found != resident.end())
+            index = found->second; // 已驻留 GPU：直接复用原槽位
+        else
+        {
+            // 1. 优先找空槽位
+            for (int i = 0; i < static_cast<int>(slots.size()); ++i)
+            {
+                if (!slots[i].id)
+                {
+                    index = i;
+                    break;
+                }
+            }
+            // 2. 无空槽则按驱逐策略选受害者
+            if (index < 0)
+                index = select_eviction_slot(pinned);  // 根据传入的pinned，防止驱逐出去
+            if (index < 0)
+                throw cudaErrorMemoryAllocation;
+            // 3. 若被踢槽位是唯一副本，先 D2H 写回 CPU 再覆盖
+            if (slots[index].id)
+            {
+                if (slots[index].exclusive_owner)
+                    writeback_slot(index);
+                resident.erase(slots[index].id);
+            }
+            slots[index] = {id, 0, 0, 0, 0, ++admit_clock, false};
+            resident.emplace(id, index);
+        }
+        auto &slot = slots[index];
+        auto &source = objects.at(id);
+        // 只有真实按需访问才推进 LRU 访问次序；投机预取保持 touched=0，猜错时最先淘汰
+        if (!speculative)
+        {
+            slot.touched = ++clock;
+            source.last_access = slot.touched;
+        }
+        // 仅增量拷贝 [slot.valid, tokens) 到 GPU 槽位（GPU-only 且已写入时 source.k==nullptr，跳过）
+        if (tokens > slot.valid && source.k != nullptr)
+        {
+            size_t offset = size_t(slot.valid) * width;             // 计算gpu已经有的
+            size_t dest = size_t(index) * slot_elements + offset;   // 计算起始位置
+            size_t bytes = size_t(tokens - slot.valid) * width * sizeof(float); // 计算要传输多少字节
+            checked(cudaMemcpyAsync(keys_ptr + dest, source.k + offset, bytes, cudaMemcpyHostToDevice, copy_stream));
+            checked(cudaMemcpyAsync(values_ptr + dest, source.v + offset, bytes, cudaMemcpyHostToDevice, copy_stream));
+            (speculative ? stats.prefetch_bytes : stats.demand_bytes) += 2 * bytes;
+            slot.valid = slot.valid_k = slot.valid_v = tokens;
+        }
+        // Exclusive 协调规则：投机预取不删源副本；仅当完整对象被真实访问命中后才释放 CPU 副本
+        if (!speculative && inclusion == KVInclusionMode::Exclusive &&
+            !source.is_disk && source.k != nullptr &&
+            size_t(slot.valid) * size_t(width) == slot_elements)
+        {
+            checked(cudaStreamSynchronize(copy_stream));
+            free_host_buf(source.k);
+            set_backing(source, Backing{nullptr, nullptr, false, source.last_access, source.admitted});
+            slot.exclusive_owner = true;
+        }
+    }
+
+    // 消费注入的 KVPrefetchPolicy 建议，在 copy_stream 上投机加载对象（speculative=true）
+    std::size_t ObjectCache::run_prefetch(const KVPrefetchContext &context, int width){
+        if (!prefetch || !slot_elements || width <= 0)
+            return 0;
+        auto planned = prefetch->plan(context);
+        if (planned.empty())
+            return 0;
+        // 保护本批计划预取的对象，防止同一批后一个预取把前一个刚预取的挤掉
+        std::set<Id> pinned;
+        for (const auto &req : planned)
+            pinned.insert(req.id);
+        std::size_t completed = 0;
+        for (const auto &req : planned)
+        {
+            if (!req.history_tokens || !objects.contains(req.id))
+                continue;
+            load(req.id, static_cast<int>(req.history_tokens), width, pinned, true);
+            ++completed;
+        }
+        return completed;
+    }
+
+    // ---------------- 4. 复制流同步、后备地址管理与 L2 预算查询 ----------------
+
+    void ObjectCache::wait_copies() noexcept{
+        if (copy_stream)
+            cudaStreamSynchronize(copy_stream);
+    }
+
+    void *ObjectCache::ensure_host_backing(Id id){
+        auto it = objects.find(id);
+        if (it == objects.end())
+            return nullptr;
+        if (!it->second.k){
+            auto slot = resident.find(id);
+            if (slot != resident.end())
+                writeback_slot(slot->second);
+        }
+        return it->second.k;
+    }
+
+    // 更新已登记对象的 K/V 源地址（例如写盘后改用文件映射地址）；返回被替换掉的旧 CPU 锁页指针（若原本在磁盘或仅在 GPU 则返回 nullptr）
+    // 调用方先等待使用旧地址的复制完成，再切换地址并归还原空间
+    void *ObjectCache::replace_backing(Id id, void *k, void *v, bool is_disk) noexcept{
+        auto &source = objects.at(id);
+        void *old_host = (!source.is_disk) ? static_cast<void *>(source.k) : nullptr;   // 若原本在磁盘或仅在 GPU 则返回 nullptr
+
+        // 统一更新 objects 中的 Backing 并精确维护 host_bytes（避免 CPU 字节统计漂移）
+        set_backing(source, Backing{
+            static_cast<float *>(k), static_cast<float *>(v), is_disk, source.last_access, source.admitted});
+        return old_host;
+    }
+
+    // 列出当前常驻 CPU 锁页内存的对象快照（不含纯 GPU 与已落盘对象），供 L2 CPU->Disk 驱逐策略使用
+    std::vector<HostBackingInfo> ObjectCache::list_host_backings() const{
+        std::vector<HostBackingInfo> result;
+        if (!host_bytes)
+            return result;
+
+        const std::size_t bytes = slot_bytes();           // 计算单个槽，是kv占的大小
+        result.reserve(bytes ? host_bytes / bytes : 0);
+        // 遍历每个后备容量
+        for (const auto &[id, backing] : objects){
+            // 如果有且不是磁盘
+            if (backing.k != nullptr && !backing.is_disk){
+                result.push_back(HostBackingInfo{
+                    .id = id,
+                    .bytes = bytes,
+                    .gpu_resident = resident.contains(id),
+                    .last_access_order = backing.last_access,
+                    .admission_order = backing.admitted,
+                });
+            }
+        }
+        return result;
+    }
+
+    // ---------------- 5. 显式驱逐与注销归还槽位 ----------------
+
+    bool ObjectCache::evict(Id id) noexcept{
+        try
+        {
+            wait_copies();                          // 复制流同步，可能有些会在传给gpu的路上
+            auto slot = resident.find(id);
+            if (slot == resident.end())
+                return true;
+            if (slots[slot->second].exclusive_owner){
+                // 是只有GPU一份，那就写回 CPU 锁页内存
+                writeback_slot(slot->second);
+            }
+            forget(id);
+            return true;
+        }
+        catch (...)
+        {
+            return false;
+        }
+    }
+
+    // 等待复制完成，归还对象占用的 GPU 槽位并移除登记；返回当前仍存活的主机内存指针（磁盘或已释放时返回 nullptr）
+    void *ObjectCache::unregister(Id id) noexcept{
+        wait_copies();
+        forget(id);
+        void *host_k = nullptr;
+        if (auto it = objects.find(id); it != objects.end())
+        {
+            if (!it->second.is_disk)
+                host_k = it->second.k;
+            set_backing(it->second, Backing{});
+            objects.erase(it);
+        }
+        return host_k;
+    }
+
+    // 清空某个 StorageId 占用的 GPU 槽位（仅清除驻留，不删除 objects 中的源地址登记）
+    void ObjectCache::forget(Id id) noexcept
+    {
+        auto it = resident.find(id);
+        if (it != resident.end())
+        {
+            slots[it->second] = {};
+            resident.erase(it);
+        }
+    }
+} // namespace CUDA_F32
+
+#endif // INFERLLM_WITH_CUDA

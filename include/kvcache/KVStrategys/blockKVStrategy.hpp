@@ -40,6 +40,8 @@ private:
     // 单条序列的页表，table[层号][逻辑页号] 对应一个 StorageId
     using Table = std::vector<std::vector<StorageId>>;
     std::unordered_map<SequenceId,Table> _sequences;
+    // 每条序列独立的分页稀疏注意力状态（Quest 摘要、选块历史与临时缓冲）
+    std::unordered_map<SequenceId, std::shared_ptr<CUDA_F32::KVAttentionState>> _attention;
 
     // 计算容纳给定数量的 token 需要多少页，尾页计作一页 （也就是向上取整，找一下需要多少页）
     size_t pages(size_t tokens) const { return tokens ? (tokens-1)/_cfg.block_tokens+1 : 0; }
@@ -49,5 +51,8 @@ private:
 
     // 供基类 acquire_layer 使用，按页边界把 token 区间拆成带页内偏移的 K/V 片段
     std::expected<KVMapping,std::error_code> lookup(SequenceId,size_t,TokenRange) const override;
+    // 当底层 Storage 提供共享对象缓存时，组装本层分页视图供算子按 StorageId 加载
+    std::expected<void, std::error_code> attach_layer_view(SequenceId id, std::size_t layer, const KVMapping& read_mapping,
+                                                    std::span<const StorageId> storage_ids, KVLayerAccess& access) override;
 
 };

@@ -33,6 +33,7 @@ struct StorageState{
     std::size_t layer = 0;
     std::size_t active_users = 0;
     bool pending_free = false;      // 这个标记是给free用的，可能有人再使用，所以等没人用的时候再释放
+    bool sealed = false;            // 对象已写满封口（只读不可变），可安全作为 L2->L3 磁盘卸载候选
 };
 
 // 对象状态和使用计数由基类统一管理 当前要求调用方串行协调访问/迁移
@@ -40,6 +41,9 @@ class KVStorage
 {
 public:
     virtual ~KVStorage() = default;
+
+    // 提供共享的物理对象缓存；直接驻留在计算 backend 时返回空
+    virtual CUDA_F32::ObjectCache* object_cache() const noexcept { return nullptr; }
     
     // 初始化
     virtual std::expected<void, std::error_code> init(std::span<const KVLayerSpec> layers, std::span<Backend *const> backend_layer) = 0;
@@ -48,6 +52,12 @@ public:
     // 同一 Storage 生命周期内不复用 ID
     // 失败时自行回滚尚未登记的资源
     virtual std::expected<StorageId, std::error_code> alloc(std::size_t layer, std::size_t capacity_tokens) = 0;
+
+    // 通知底层该对象已写满封口（只读不可变）；何时落盘由底层存储按预算决策
+    virtual std::expected<void, std::error_code> seal(StorageId id);
+
+    // 显式将对象内容写回磁盘（如按需 checkpoint 或底层预算驱逐）；迁移失败仍保留原数据
+    virtual std::expected<void, std::error_code> persist(StorageId) { return {}; }
 
     // 放弃对象所有权：仍在使用则延后释放，否则立即回收
     void free(StorageId id) noexcept;

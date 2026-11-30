@@ -35,8 +35,8 @@ public:
 
     // 注意力
     static Tensor* soft_max(Graph& g, Tensor* x, Tensor* mask, float scale);
-    // TODO:如果要新增pageattention的话就要新增加接口，或者本身要支持跨步访问
-    static Tensor* flash_attn(Graph& g, Tensor* q, Tensor* k, Tensor* v,const AttnParams& p,std::string_view name="flash_attn");
+    static Tensor* flash_attn(Graph& g, Tensor* q, Tensor* k, Tensor* v, const AttnParams& p, std::string_view name="flash_attn");
+    static Tensor* flash_attn_quest(Graph& g, Tensor* q, Tensor* k, Tensor* v, const AttnParams& p, std::string_view name="flash_attn_quest");
 
     // 索引
     // table: [n_embd, n_vocab], indices: [n_tokens] → out: [n_embd, n_tokens]

@@ -1,6 +1,8 @@
 #pragma once
 #include <cstdint>
 
+struct KVPageTableView;
+
 // 注意力算子的参数包
 struct AttnParams {
     // 结构
@@ -19,4 +21,5 @@ struct AttnParams {
     // 预留对齐
     uint32_t attention_sink_tokens = 0;
     uint32_t _pad = 0;
+    const KVPageTableView* pages = nullptr; // 本次 attention 借用的 KV 页表
 };

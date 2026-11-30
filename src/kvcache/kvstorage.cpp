@@ -1,6 +1,13 @@
 #include "../../include/kvcache/kvstorage.hpp"
 #include <limits>
 
+std::expected<void, std::error_code> KVStorage::seal(StorageId id){
+    auto it = _states.find(id);
+    if (it == _states.end())
+        return std::unexpected(std::make_error_code(std::errc::invalid_argument));
+    it->second.sealed = true;
+    return {};
+}
 
 void KVStorage::free(StorageId id) noexcept{
     auto it = _states.find(id);
@@ -26,7 +33,7 @@ std::expected<KVStorageObject, std::error_code> KVStorage::acquire(StorageId id,
     }
     // 当前使用者 == 0 
     if (it->second.active_users == 0){
-        // 准备数据到指定的layer
+        // 准备数据到指定的layer todo：暂时还没有指定history_token
         auto prepared = prepare_object({.id = id, .layer = layer, .writable = {}});
         if (!prepared)
             return std::unexpected(prepared.error());

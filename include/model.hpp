@@ -114,7 +114,7 @@ public:
     //不同的模型构建计算图的方式不同
     virtual std::expected<Graph, std::error_code> build_graph(GraphContext& g_ctx) const=0;
     
-    Tensor *append_kv(Graph &g, Tensor *current, const Tensor &writable, const Tensor &readable) const;
+    Tensor *append_kv(Graph &g, Tensor *current, const KVLayerAccess &access, bool values) const;
 
 private:
     std::vector<Tensor *> get_layer_tensors(const LayerWeights &lw);

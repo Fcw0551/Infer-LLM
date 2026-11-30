@@ -76,15 +76,14 @@ std::expected<void, std::error_code> BlockKVStrategy::reserve_append(SequenceId 
 }
 
 
-// 确认本轮预留，将本轮刚写满的页交给底层持久化
+// 确认本轮预留，通知底层本轮刚写满的页已封口（只读不可变），何时落盘由底层按预算决定
 std::expected<void, std::error_code> BlockKVStrategy::commit_append(SequenceId id, TokenRange range){
     auto it = _sequences.find(id);
     if (it == _sequences.end())
         return invalid();
     for (const auto &layer : it->second)
-        for (size_t p = range.begin / _cfg.block_tokens; p < range.end() / _cfg.block_tokens; ++p)
-        {
-            auto r = _storage->persist(layer.at(p));
+        for (size_t p = range.begin / _cfg.block_tokens; p < range.end() / _cfg.block_tokens; ++p){
+            auto r = _storage->seal(layer.at(p));
             if (!r)
                 return r;
         }
@@ -106,6 +105,7 @@ std::expected<void, std::error_code> BlockKVStrategy::release_sequence(SequenceI
     if (it == _sequences.end())
         return invalid();
     truncate(it->second, 0);
+    _attention.erase(id);
     _sequences.erase(it);
     return {};
 }
@@ -114,6 +114,7 @@ std::expected<void, std::error_code> BlockKVStrategy::release_sequence(SequenceI
 std::expected<void, std::error_code> BlockKVStrategy::clear_sequence(){
     for (auto &[id, table] : _sequences)
         truncate(table, 0);
+    _attention.clear();
     _sequences.clear();
     return {};
 }
@@ -125,6 +126,7 @@ std::expected<KVMapping, std::error_code> BlockKVStrategy::lookup(SequenceId id,
         return invalid();
     const auto &ids = it->second[layer];
     KVMapping mapping;
+    mapping.page_tokens = _cfg.block_tokens;
     for (size_t pos = range.begin; pos < range.end();)
     {
         size_t page = pos / _cfg.block_tokens;      // 某一页
@@ -137,4 +139,31 @@ std::expected<KVMapping, std::error_code> BlockKVStrategy::lookup(SequenceId id,
     }
     mapping.v = mapping.k;
     return mapping;
+}
+
+// 当底层 Storage 提供共享对象缓存时，组装本层分页视图供算子按 StorageId 加载
+std::expected<void, std::error_code> BlockKVStrategy::attach_layer_view(SequenceId id, std::size_t, const KVMapping& read_mapping,
+    std::span<const StorageId> storage_ids, KVLayerAccess& access){
+    auto* cache = _storage->object_cache();
+    if (!cache)
+        return {};
+    // K 和 V 共用同一页对象，read_mapping 覆盖完整前缀 [0, n_past + n_new)，
+    // 因此 acquire 后的 storage_ids 顺序与逻辑页号一一对应
+    if (storage_ids.size() != read_mapping.k.size() || read_mapping.v.size() != read_mapping.k.size())
+        return invalid();
+    for (std::size_t i = 0; i < storage_ids.size(); ++i)
+    {
+        if (storage_ids[i] != read_mapping.k[i].storage_id ||
+            storage_ids[i] != read_mapping.v[i].storage_id)
+            return invalid();
+    }
+    access.pages = std::make_unique<KVPageTableView>(KVPageTableView{
+        storage_ids,
+        read_mapping.page_tokens,
+        _cfg.max_tokens_per_sequence,
+        _cfg.tokens_per_head,
+        _cfg.layers,
+        cache,
+        &_attention[id]});
+    return {};
 }
