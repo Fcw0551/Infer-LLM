@@ -23,7 +23,11 @@ namespace CUDA_F32
 
     cudaError_t compute_flash_attn(Tensor *dst, cudaStream_t stream);
 
+    cudaError_t compute_flash_attn_quest(Tensor *dst, cudaStream_t stream);
+
     cudaError_t compute_cpy(Tensor *dst, cudaStream_t stream);
+
+    cudaError_t compute_cpy_quest(Tensor *dst, cudaStream_t stream);
 
     cudaError_t compute_view(Tensor *dst, cudaStream_t stream);
 };
