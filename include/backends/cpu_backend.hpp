@@ -83,6 +83,8 @@ public:
 
     // 是否支持算子，上层schedule调用
     bool supports_op(OperationType op, const Tensor& t) const {
+        if (op == OperationType::GGML_OP_CPY_QUEST || op == OperationType::GGML_OP_FLASH_ATTN_QUEST)
+            return false;
         return true;
     }
     

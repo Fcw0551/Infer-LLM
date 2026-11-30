@@ -227,8 +227,10 @@ std::expected<void, std::error_code> CUDABackend::dispatch(Tensor* node) {
     case OperationType::GGML_OP_MUL_MAT:        return check_cuda(CUDA_F32::compute_mul_mat(node,_stream));
     case OperationType::GGML_OP_RESHAPE:        return check_cuda(CUDA_F32::compute_reshape(node,_stream));
     case OperationType::GGML_OP_ROPE:           return check_cuda(CUDA_F32::compute_rope(node,_stream));
-    case OperationType::GGML_OP_FLASH_ATTN_EXT: return check_cuda(CUDA_F32::compute_flash_attn(node,_stream));
-    case OperationType::GGML_OP_CPY:            return check_cuda(CUDA_F32::compute_cpy(node,_stream));
+    case OperationType::GGML_OP_FLASH_ATTN_EXT:   return check_cuda(CUDA_F32::compute_flash_attn(node,_stream));
+    case OperationType::GGML_OP_FLASH_ATTN_QUEST: return check_cuda(CUDA_F32::compute_flash_attn_quest(node,_stream));
+    case OperationType::GGML_OP_CPY:              return check_cuda(CUDA_F32::compute_cpy(node,_stream));
+    case OperationType::GGML_OP_CPY_QUEST:        return check_cuda(CUDA_F32::compute_cpy_quest(node,_stream));
     case OperationType::GGML_OP_VIEW:           return check_cuda(CUDA_F32::compute_view(node,_stream));
 
     case OperationType::GGML_OP_NONE:
