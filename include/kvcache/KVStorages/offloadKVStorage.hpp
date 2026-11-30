@@ -1,4 +1,6 @@
 #pragma once
+// 分层对象存储：无 block/page 概念，仅按 StorageId 管理 K/V 对象的内存分配、
+// 跨介质搬运（CPU / GPU / Disk）以及驱逐与预取策略
 
 #include <cstddef>
 #include <cstdint>
@@ -15,96 +17,67 @@
 #include "kvEvictionPolicy.hpp"
 #include "kvPrefetchPolicy.hpp"
 
-// prepare_object 和基础分配/释放已实现；完整调用链及驱逐/预取仍待接入
-// 设计范围：CPU、该层的一个 GPU、磁盘；串行协调、同步搬运、连续追加
-// 已支持从登记的磁盘文件区域恢复；磁盘空间管理和写出尚未实现
-// 不覆盖 acquire/release_access：现有基类的非虚接口不能被派生类替换
-//
-// 接入时尚需完成的调用链变动：
-// 1. acquire 接收 KVObjectAccessRequest，并将其传入 prepare_object；
-//    基类 prepare_object 已改声明，Naive override 和 .cpp 调用仍需同步调整；
-//    不能用隐藏同名 acquire 的方式绕过
-// 2. 每次成功 acquire（包括 active_users > 0 的路径）调用访问通知 hook；
-//    Offload 用它更新 LRU 次序；不能在 acquire 时把未完成的写入标为有效
-// 3. KVStrategy 对同一 StorageId 汇总读写需求后只 acquire 一次
-//    reserve/commit/abort 的逻辑长度仍由 Manager 管理
-// 4. 接入计算完成/失败通知：K/V 均成功完成才推进 valid_tokens；失败或 abort
-//    将所有副本前缀长度截断到保留的历史长度。现有 release_access 仅减计数，不够表达此语义
-// 5. 当前 evict/writeback 声明仍描述 GPU→CPU 路径；接入磁盘时需明确源/目标层级，
-//    配套磁盘预算、文件区域分配及读写接口。仅有 disk 状态不代表磁盘 offload 已可运行
-
 struct KVDeviceBudget {
     Backend* backend = nullptr;     // 非拥有；一个物理设备不能重复登记独立预算
     std::size_t resident_bytes = 0; // 硬上限，0 表示不允许设备驻留
     std::size_t prefetch_bytes = 0; // 上述总预算的子集，0 表示禁用预取
 };
 
-// 首次alloc的时候是在哪里分配
-enum class KVFristAllocPlacement {
-    CPU,             // alloc 在 CPU 分配
-    LayerBackend,    // alloc 在该层计算 backend 分配
-};
-
 struct OffloadKVStorageConfig {
+    // 通用多副本模式：指定 CPU backend 和各计算设备预算
+    Backend *host_backend = nullptr;
+    std::vector<KVDeviceBudget> device_budgets;
+    KVFristAllocPlacement first_alloc = KVFristAllocPlacement::LayerBackend;
 
-    Backend *host_backend = nullptr;                                // 必须提供 CPU backend；其生命周期及预算中 backend 均长于 Storage
+    // 三级缓存包含策略（Inclusive / Exclusive / Hybrid）
+    KVInclusionMode inclusion_mode = KVInclusionMode::Hybrid;
 
-    std::vector<KVDeviceBudget> device_budgets;                     // 每个非 CPU 计算设备必须有预算；包括对齐/池块造成的实际占用
-
-    KVFristAllocPlacement first_alloc = KVFristAllocPlacement::CPU; // 首次alloc时，主要分配在哪里
+    // CPU 内存预算与磁盘卸载配置
+    std::size_t cpu_bytes = 448ULL << 20;   // CPU 内存预算（字节）
+    std::string disk_directory;             // 预留：磁盘卸载目录
 };
 
 class OffloadKVStorage final : public KVStorage {
 public:
-    // 策略所有权移交 Storage；两者均不得为空，禁用预取使用 NoKVPrefetchPolicy
-    OffloadKVStorage(OffloadKVStorageConfig config,std::unique_ptr<KVEvictionPolicy> eviction,std::unique_ptr<KVPrefetchPolicy> prefetch);
-   
+    // 统一构造入口：策略所有权移交 Storage，默认使用 LRU 驱逐 + 禁用预取
+    explicit OffloadKVStorage(
+        OffloadKVStorageConfig config = {},
+        std::unique_ptr<KVEvictionPolicy> eviction = std::make_unique<LRUKVEvictionPolicy>(),
+        std::unique_ptr<KVPrefetchPolicy> prefetch = std::make_unique<NoKVPrefetchPolicy>()
+    );
+
+    OffloadKVStorage(const OffloadKVStorage&) = delete;
+    OffloadKVStorage& operator=(const OffloadKVStorage&) = delete;
+
     // 调用方必须先完成计算并归还所有访问；释放所有副本，无须保存待销毁数据
     ~OffloadKVStorage() override;
 
+    // 校验各层的 K/V 布局和计算 backend，保存后续分配需要的信息
     std::expected<void, std::error_code> init(std::span<const KVLayerSpec> layers,std::span<Backend *const> backend_layer) override;
 
-    // 按 first_alloc 选择 CPU 或层计算 backend，登记稳定 ID 和初始副本
-    // CPU 计算层直接使用兼容的 CPU 存储；不得把普通主机指针标记成 GPU 指针
+    // 为一层申请 capacity_tokens 个位置，返回稳定的 StorageId
     std::expected<StorageId, std::error_code> alloc(std::size_t layer, std::size_t capacity_tokens) override;
+
+    // 显式驱逐 GPU 副本（有下层备份直接丢弃，唯一副本先写回 CPU 再释放）
+    std::expected<void, std::error_code> evict(StorageId id);
+
+    // 消费预取策略建议，投机加载对象到计算设备（预取阶段不删源副本，避免误猜触发双倍写回）
+    std::expected<std::size_t, std::error_code> prefetch(const KVPrefetchContext& context);
 private:
     friend struct OffloadKVStorageTestAccess;
     std::expected<StorageId, std::error_code> alloc_on(std::size_t layer, std::size_t capacity_tokens, Backend& backend);
     std::expected<StorageId, std::error_code> alloc_cpu(std::size_t layer, std::size_t capacity_tokens);
     std::expected<StorageId, std::error_code> alloc_layerBackend(std::size_t layer, std::size_t capacity_tokens);
 
-public:
-    // 移除设备副本，保留 ID/CPU 存储；CPU-only 对象无须迁出
-    // 活跃访问返回 busy；写回失败保留设备副本，不允许复用其空间
-    // 只有 CPU 副本落后时才写回；正常追加仅需同步可能修改的尾部
-    std::expected<void, std::error_code> evict(StorageId id);
-
-    // 可选的上层调度入口：消费策略建议，第一版同步执行
-    // 不增加 active_users，不返回 Tensor 视图；预算不足可跳过建议
-    // 返回实际完成的对象数；传输失败返回错误，但已有有效副本必须保留
-    // 第一版预取不为投机加载驱逐其他对象，按需加载始终优先
-    std::expected<std::size_t, std::error_code> prefetch(const KVPrefetchContext& context);
-
-private:
-    // 根据 request.id 查询副本表，选择覆盖所需历史的有效源；不由调用者指定源
-    // 成功时 object 指向计算 backend，数据已就绪；命中驻留不重复复制
+    // 搬运入口：speculative=true 时为投机预取（不更新访问次序、不按 Exclusive 删源）
+    std::expected<void, std::error_code> prepare_object_impl(const KVObjectAccessRequest& request, bool speculative);
     std::expected<void, std::error_code> prepare_object(const KVObjectAccessRequest& request) override;
 
     // 基类保证 active_users == 0；销毁所有副本资源及策略元信息
     void destroy_object(StorageId id) noexcept override;
 
-    // ------------ 以下为接入新基类签名/hook 时使用的内部职责边界 ----------------------
-    // 保证当前对象在计算设备上可用
-    std::expected<void, std::error_code> ensure_resident(const KVObjectAccessRequest& request);
-    // 记录访问元信息
-    void record_access(const KVObjectAccessRequest& request) noexcept;
-
-    // 当前仅检查硬预算，不自动驱逐；不足返回 not_enough_memory。
-    // 后续接入 LRU/写回时再按 protected_id 排除本次目标及活跃对象。
+    // 按策略和预算驱逐非活跃 GPU 副本；唯一副本先写回 CPU 再释放
     std::expected<void, std::error_code> make_room(Backend& backend, std::size_t required_bytes, StorageId protected_id);
-
-    // 仅同步落后的数据；无逻辑 commit 含义
-    // abort 后尾部仍按未提交数据处理，下次访问不得将其作为有效历史
     std::expected<void, std::error_code> writeback(StorageId id);
 
     // 一份连续 K/V 内存。只保留一个类型，不再区分 Location 和 ReplicaState
@@ -142,8 +115,8 @@ private:
         std::optional<KVDiskCopy> disk;
         // CPU 计算层不使用 gpu，但可以有 disk；gpu.backend 必须等于该层计算 backend
         // 不额外维护 current_location/dirty，避免与指针和长度重复记录
-        std::uint64_t last_access_order = 0;
-        std::uint64_t admission_order = 0;
+        std::uint64_t last_access_order = 0;  // 最近一次真实访问序号
+        std::uint64_t admission_order = 0;    // 入池序号 （访问是访问，入池是入池，入池不代表访问，可能是预取进来的）
     };
 
     // 状态约束（串行、仅追加，已提交历史不可修改）：
@@ -164,15 +137,11 @@ private:
     // alloc 同时登记两张表（失败回滚）；destroy_object 清理本表及物理资源，
     // 基类随后删除 _states。object 仅描述当前计算视图，不是所有副本的资源所有者
     // 迁出后应清空失效的计算地址；已 acquire 的视图存活期间禁止迁移
-    // 读取仍受 request.history_tokens 限制；完成/失败通知接入点见文件顶部
+    // 读取仍受 request.history_tokens 限制
     std::unordered_map<StorageId, OffloadObjectState> _offload_states;
+    std::uint64_t _access_clock = 0;
+    std::uint64_t _admission_clock = 0;
 
-    // 基类的成员变量
-    // std::unordered_map<StorageId, StorageState> _states;
-    // std::vector<KVLayerSpec> _layers;
-    // std::vector<Backend *> _backend_layer;
-    // StorageId _next_storage_id = 1;
-    
     OffloadKVStorageConfig _config;
     std::unique_ptr<KVEvictionPolicy> _eviction;
     std::unique_ptr<KVPrefetchPolicy> _prefetch;
