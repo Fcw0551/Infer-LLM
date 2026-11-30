@@ -37,7 +37,30 @@ int main(int argc, char** argv) try {
     check(model->load_weight(), "weights");
     check(model->plan_weights_placement({gpu.get(), cpu.get()},
           PlacementConfig{.n_ctx = static_cast<uint32_t>(capacity)}), "placement");
-    Runner runner(*model, *cpu, gpu.get(), layers, capacity);
+    bool prefetch = false;
+    std::unique_ptr<KVStorage> storage = std::make_unique<NaiveKVStorage>();
+#ifdef INFERLLM_QUEST_OFFLOAD
+    OffloadKVStorage* blocks = nullptr;
+    const std::string mode = std::getenv("KV_MODE") ? std::getenv("KV_MODE") : "reference";
+    if (mode != "reference") {
+        if (mode != "demand" && mode != "prefetch") throw std::runtime_error("invalid KV_MODE");
+        size_t mib = std::stoul(std::getenv("KV_MIB") ? std::getenv("KV_MIB") : "448");
+        prefetch = mode == "prefetch";
+        auto owner = std::make_unique<OffloadKVStorage>(OffloadKVPoolConfig{.gpu_bytes=mib << 20});
+        blocks = owner.get();
+        storage = std::move(owner);
+    }
+    std::ofstream logits_file;
+    if (auto path = std::getenv("KV_LOGITS")) {
+        logits_file.open(path, std::ios::binary);
+        logits_file.exceptions(std::ios::failbit | std::ios::badbit);
+    }
+#endif
+    size_t page_tokens=0;
+#ifdef INFERLLM_QUEST_OFFLOAD
+    if (blocks) page_tokens=block;
+#endif
+    Runner runner(*model, *cpu, gpu.get(), layers, capacity, std::move(storage),page_tokens,budget,prefetch);
     auto trace = std::unique_ptr<std::FILE, decltype(&std::fclose)>(std::fopen(argv[2], "w"), &std::fclose);
     if (!trace) throw std::runtime_error("cannot open Quest trace");
     runner.begin_request();
@@ -63,6 +86,9 @@ int main(int argc, char** argv) try {
             break;
         }
 
+#ifdef INFERLLM_QUEST_OFFLOAD
+        auto input_start = Clock::now();
+#endif
         CUDA_F32::quest_experiment_configure(nullptr, nullptr, 0, 0);
         for (size_t start = 0; start + 1 < input.size();) {
             const auto end = std::min(start + 128, input.size() - 1);
@@ -70,11 +96,30 @@ int main(int argc, char** argv) try {
             start = end;
         }
         CUDA_F32::quest_experiment_configure(nullptr, nullptr, block, budget);
+#ifdef INFERLLM_QUEST_OFFLOAD
+        auto run = [&](int32_t token) {
+            std::vector<float> logits;
+            runner.evaluate({token}, false, 0, 0, logits_file.is_open() ? &logits : nullptr);
+            if (logits_file.is_open())
+                logits_file.write(reinterpret_cast<const char*>(logits.data()), logits.size()*sizeof(float));
+        };
+        auto boundary_start = Clock::now();
+        run(input.back());
+        auto decode_start = Clock::now();
+        std::cerr << "KV_INPUT_SECONDS " << call << ' ' << seconds(input_start, decode_start) << '\n';
+        for (auto token : reply) run(token);
+        auto finish = Clock::now();
+        auto [demand,prefetch,wait] = blocks ? blocks->stats() : KVTransferStats{};
+        std::cerr << "KV_METRIC " << call << ' ' << reply.size() << ' ' << seconds(decode_start, finish)
+                  << ' ' << seconds(boundary_start, decode_start) << ' ' << demand << ' ' << prefetch
+                  << ' ' << wait << '\n';
+#else
         CUDA_F32::quest_selection_trace(trace.get(), call, "boundary");
         runner.evaluate({input.back()}, false);
         CUDA_F32::quest_selection_trace(trace.get(), call, "decode");
         for (const auto token : reply) runner.evaluate({token}, false);
         CUDA_F32::quest_selection_trace(nullptr, 0, nullptr);
+#endif
         if (std::fflush(trace.get()) != 0) throw std::runtime_error("flush failed");
         protocol << "ok " << position << ' ' << input.size() << ' ' << reply.size()
                  << '\n' << std::flush;

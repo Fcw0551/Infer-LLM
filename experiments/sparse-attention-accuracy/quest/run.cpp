@@ -20,6 +20,7 @@ struct QuestSweepAccess {
     }
 };
 
+#ifndef INFERLLM_QUEST_NO_MAIN
 int main(int argc, char** argv) try {
     const bool inventory = argc >= 3 && std::string_view(argv[2]) == "inventory";
     if (argc < (inventory ? 4 : 7))
@@ -176,3 +177,5 @@ int main(int argc, char** argv) try {
     std::cerr << e.what() << '\n';
     return 1;
 }
+
+#endif

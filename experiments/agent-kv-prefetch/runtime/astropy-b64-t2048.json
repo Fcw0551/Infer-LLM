@@ -1,0 +1,184 @@
+{
+  "instance": "astropy__astropy-12907",
+  "sha256": "25bc166a1055f1304f44db28ba69787ff51ddaefdd693764a67e08605b017204",
+  "model": "Qwen3-0.6B-F32.gguf",
+  "block": 64,
+  "budget": 2048,
+  "capacity_mib": 448,
+  "context": 4096,
+  "timing": [
+    {
+      "repeat": 1,
+      "mode": "demand",
+      "rounds": [
+        {
+          "call": 1,
+          "tokens": 34,
+          "seconds": 3.09521,
+          "boundary_seconds": 0.155647,
+          "cumulative_demand_bytes": 313098240,
+          "cumulative_prefetch_bytes": 0,
+          "cumulative_wait_seconds": 0.0441224,
+          "input_to_first_logits_seconds": 9.91089
+        },
+        {
+          "call": 2,
+          "tokens": 170,
+          "seconds": 38.3096,
+          "boundary_seconds": 0.254096,
+          "cumulative_demand_bytes": 139548508160,
+          "cumulative_prefetch_bytes": 0,
+          "cumulative_wait_seconds": 9.46925,
+          "input_to_first_logits_seconds": 23.1455
+        }
+      ],
+      "tokens_per_second": 4.926963799616518
+    },
+    {
+      "repeat": 1,
+      "mode": "prefetch",
+      "rounds": [
+        {
+          "call": 1,
+          "tokens": 34,
+          "seconds": 3.21769,
+          "boundary_seconds": 0.154003,
+          "cumulative_demand_bytes": 313098240,
+          "cumulative_prefetch_bytes": 0,
+          "cumulative_wait_seconds": 0.106663,
+          "input_to_first_logits_seconds": 9.97849
+        },
+        {
+          "call": 2,
+          "tokens": 170,
+          "seconds": 37.0745,
+          "boundary_seconds": 0.257034,
+          "cumulative_demand_bytes": 6072647680,
+          "cumulative_prefetch_bytes": 137433710592,
+          "cumulative_wait_seconds": 0.754346,
+          "input_to_first_logits_seconds": 23.0872
+        }
+      ],
+      "tokens_per_second": 5.0630159343535315
+    },
+    {
+      "repeat": 2,
+      "mode": "prefetch",
+      "rounds": [
+        {
+          "call": 1,
+          "tokens": 34,
+          "seconds": 3.0988,
+          "boundary_seconds": 0.156196,
+          "cumulative_demand_bytes": 313098240,
+          "cumulative_prefetch_bytes": 0,
+          "cumulative_wait_seconds": 0.0442491,
+          "input_to_first_logits_seconds": 9.96801
+        },
+        {
+          "call": 2,
+          "tokens": 170,
+          "seconds": 36.7649,
+          "boundary_seconds": 0.250068,
+          "cumulative_demand_bytes": 6072647680,
+          "cumulative_prefetch_bytes": 137433710592,
+          "cumulative_wait_seconds": 0.492232,
+          "input_to_first_logits_seconds": 23.4429
+        }
+      ],
+      "tokens_per_second": 5.117437668856629
+    },
+    {
+      "repeat": 2,
+      "mode": "demand",
+      "rounds": [
+        {
+          "call": 1,
+          "tokens": 34,
+          "seconds": 3.14813,
+          "boundary_seconds": 0.153554,
+          "cumulative_demand_bytes": 313098240,
+          "cumulative_prefetch_bytes": 0,
+          "cumulative_wait_seconds": 0.0596148,
+          "input_to_first_logits_seconds": 9.94421
+        },
+        {
+          "call": 2,
+          "tokens": 170,
+          "seconds": 37.8092,
+          "boundary_seconds": 0.253959,
+          "cumulative_demand_bytes": 139548508160,
+          "cumulative_prefetch_bytes": 0,
+          "cumulative_wait_seconds": 9.53677,
+          "input_to_first_logits_seconds": 23.1607
+        }
+      ],
+      "tokens_per_second": 4.980793425743329
+    },
+    {
+      "repeat": 3,
+      "mode": "demand",
+      "rounds": [
+        {
+          "call": 1,
+          "tokens": 34,
+          "seconds": 3.2003,
+          "boundary_seconds": 0.151493,
+          "cumulative_demand_bytes": 313098240,
+          "cumulative_prefetch_bytes": 0,
+          "cumulative_wait_seconds": 0.101104,
+          "input_to_first_logits_seconds": 9.89413
+        },
+        {
+          "call": 2,
+          "tokens": 170,
+          "seconds": 38.3819,
+          "boundary_seconds": 0.262828,
+          "cumulative_demand_bytes": 139548508160,
+          "cumulative_prefetch_bytes": 0,
+          "cumulative_wait_seconds": 9.39492,
+          "input_to_first_logits_seconds": 23.5407
+        }
+      ],
+      "tokens_per_second": 4.905945332377796
+    },
+    {
+      "repeat": 3,
+      "mode": "prefetch",
+      "rounds": [
+        {
+          "call": 1,
+          "tokens": 34,
+          "seconds": 3.22454,
+          "boundary_seconds": 0.156576,
+          "cumulative_demand_bytes": 313098240,
+          "cumulative_prefetch_bytes": 0,
+          "cumulative_wait_seconds": 0.0423691,
+          "input_to_first_logits_seconds": 10.205
+        },
+        {
+          "call": 2,
+          "tokens": 170,
+          "seconds": 36.7336,
+          "boundary_seconds": 0.262627,
+          "cumulative_demand_bytes": 6072647680,
+          "cumulative_prefetch_bytes": 137433710592,
+          "cumulative_wait_seconds": 0.511697,
+          "input_to_first_logits_seconds": 23.4032
+        }
+      ],
+      "tokens_per_second": 5.105342741178643
+    }
+  ],
+  "validation": {
+    "demand": {
+      "values": 31298816,
+      "max_abs": 0.0
+    },
+    "prefetch": {
+      "values": 31298816,
+      "max_abs": 0.0
+    }
+  },
+  "gpu": "NVIDIA GeForce RTX 4060 Laptop GPU"
+}

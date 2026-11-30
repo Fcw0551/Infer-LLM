@@ -8,6 +8,8 @@
 #include "scheduler.hpp"
 #include "kvcache/kvcacheManager.hpp"
 #include "kvcache/KVStorages/naiveKVStorage.hpp"
+#include "kvcache/KVStorages/cudaCacheKVStorage.hpp"
+#include "kvcache/KVStrategys/blockKVStrategy.hpp"
 #include "kvcache/KVStrategys/contiguousKVStrategy.hpp"
 
 #include <algorithm>
@@ -29,6 +31,14 @@
 #include <sys/resource.h>
 #include <vector>
 
+#ifdef INFERLLM_FIXED_KV_BENCH
+namespace CUDA_F32 {
+void quest_experiment_configure(std::FILE*, const char*, int, int);
+}
+#endif
+
+struct QuestSweepAccess;
+
 namespace {
 using Clock = std::chrono::steady_clock;
 double seconds(Clock::time_point a, Clock::time_point b) {
@@ -37,7 +47,7 @@ double seconds(Clock::time_point a, Clock::time_point b) {
 
 struct Options {
     std::string model = BENCH_DEFAULT_MODEL;
-    std::string mode = "all", csv, profile, backend = "cuda:0";
+    std::string mode = "all", csv, profile, backend = "cuda:0", kv_mode = "resident", disk_directory;
     size_t prompt = 16, generated = 8, repeats = 3, warmup = 1, threads = 0;
     bool help = false;
 };
@@ -60,6 +70,8 @@ Options parse(int argc, char** argv) {
         if (i+1 == argc) throw std::runtime_error("参数缺少值："+std::string(key));
         const std::string_view value(argv[++i]);
         if (key == "--model" || key == "-m") o.model = value;
+        else if (key == "--kv-disk-dir") o.disk_directory = value;
+        else if (key == "--kv-mode") o.kv_mode = value;
         else if (key == "--backend") o.backend = value;
         else if (key == "--profile") o.profile = value;
         else if (key == "--mode") o.mode = value;
@@ -71,6 +83,11 @@ Options parse(int argc, char** argv) {
         else if (key == "--csv") o.csv = value;
         else throw std::runtime_error("未知参数："+std::string(key));
     }
+    if (o.kv_mode != "resident" && o.kv_mode != "demand" && o.kv_mode != "prefetch")
+        throw std::runtime_error("--kv-mode must be resident, demand or prefetch");
+    if (!o.disk_directory.empty() && o.kv_mode=="resident") throw std::runtime_error("disk pool requires block KV");
+    if (o.kv_mode != "resident" && o.backend != "cuda:0")
+        throw std::runtime_error("KV block offload requires CUDA");
     if (o.backend != "cuda:0" && o.backend != "cpu")
         throw std::runtime_error("--backend 必须是 cuda:0 或 cpu");
     if (o.mode != "pp" && o.mode != "pg" && o.mode != "all")
@@ -93,6 +110,8 @@ void help() {
               << "  --backend cuda:0|cpu      默认 cuda:0；cpu 用于对照\n"
               << "  -m, --model PATH          模型 GGUF，默认仓库内 Qwen3-0.6B-F32\n"
               << "  --mode pp|pg|all          输入处理 / 连续生成 / 两者，默认 all\n"
+              << "  --kv-mode MODE           resident (default), demand, prefetch\n"
+              << "  --kv-disk-dir DIR        write committed full blocks to a temporary file in DIR\n"
               << "  --profile NAME           p32=32/128, p64=64/128, p128=128/128, p256=256/128\n"
               << "  -p, --prompt-tokens N     合成输入 token 数，默认 16\n"
               << "  -n, --gen-tokens N        pg 固定采样次数，默认 8\n"
@@ -130,6 +149,7 @@ struct Step {
 };
 
 class Runner {
+    friend struct ::QuestSweepAccess;
     ModelBase& model_;
     Backend& backend_;
     bool cuda_;
@@ -143,13 +163,16 @@ class Runner {
     Tensor *tokens_, *pos_;
     Sampler sampler_;
 public:
-    Runner(ModelBase& model, Backend& backend, Backend* gpu, const std::vector<KVLayerSpec>& layers, size_t capacity)
+    Runner(ModelBase& model, Backend& backend, Backend* gpu, const std::vector<KVLayerSpec>& layers, size_t capacity,
+           std::unique_ptr<KVStorage> storage = std::make_unique<NaiveKVStorage>(), size_t block_tokens=0, int tokens_per_head=2048)
         : model_(model), backend_(backend), cuda_(gpu != nullptr),
           devices_(gpu ? std::vector<Backend*>{gpu, &backend} : std::vector<Backend*>{&backend}),
-          cache_(std::make_unique<ContiguousKVStrategy>(std::make_unique<NaiveKVStorage>())),
+          cache_(block_tokens ? std::unique_ptr<KVStrategy>(std::make_unique<BlockKVStrategy>(std::move(storage)))
+                              : std::make_unique<ContiguousKVStrategy>(std::move(storage))),
           context_(&backend), scheduler_(devices_) {
         std::vector<Backend*> placement(layers.size(), gpu ? gpu : &backend);
-        KVCacheConfig config{.layers = layers.size(), .max_tokens_per_sequence = capacity};
+        KVCacheConfig config{.layers = layers.size(), .max_tokens_per_sequence = capacity,.block_tokens=block_tokens,
+                             .tokens_per_head=tokens_per_head};
         check(cache_.init(layers, placement, config), "初始化 KV 失败");
         tokens_ = context_.make_tensor("bench_tokens", DataType::GGML_TYPE_I32, {1});
         pos_ = context_.make_tensor("bench_positions", DataType::GGML_TYPE_I32, {1});
@@ -181,7 +204,10 @@ public:
         check(context_.set_kv_cache(nullptr, kInvalidSequenceId), "解绑 KV 失败");
     }
 
-    Step evaluate(const std::vector<int32_t>& input, bool sample) {
+    Step evaluate(const std::vector<int32_t>& input, bool sample,
+                  uint32_t window = 0, uint32_t sink = 0, std::vector<float>* output_logits = nullptr) {
+        context_.attention_window = window;
+        context_.attention_sink_tokens = sink;
         Step s;
         const auto start = Clock::now();
         const auto n_past = take(cache_.length(sequence_), "查询 KV 长度失败");
@@ -213,11 +239,12 @@ public:
                 throw std::runtime_error(std::string("CUDA 执行失败：") + cudaGetErrorString(sync_error));
             const auto executed = Clock::now();
             s.execute = seconds(built, executed);
-            if (sample) {
+            if (sample || output_logits) {
                 if (graph.outputs().size() != 1 || !graph.outputs().front())
                     throw std::runtime_error("预期一个 logits 输出");
                 auto logits = take(read_logits(*graph.outputs().front(), input.size()-1), "读取 logits 失败");
-                s.token = take(sampler_.sample(logits), "采样失败");
+                if (sample) s.token = take(sampler_.sample(logits), "采样失败");
+                if (output_logits) *output_logits = std::move(logits);
             }
             s.ready = Clock::now();
             s.sample = sample ? seconds(executed, s.ready) : 0;
@@ -247,7 +274,7 @@ double peak_rss_mib() {
     return static_cast<double>(usage.ru_maxrss)/1024.0;
 }
 
-Result run(Runner& runner, const std::vector<int32_t>& prompt, size_t generated) {
+Result run(Runner& runner, const std::vector<int32_t>& prompt, size_t generated, bool chunk_prefill = false) {
     Result r;
     r.test = generated ? "pg-kv" : "pp";
     r.prompt = prompt.size(); r.generated = generated;
@@ -259,7 +286,22 @@ Result run(Runner& runner, const std::vector<int32_t>& prompt, size_t generated)
     for (size_t i=0; i<steps; ++i) {
         Step s;
         try {
-            s = runner.evaluate(ids, generated != 0);
+#ifdef INFERLLM_FIXED_KV_BENCH
+            chunk_prefill = true;
+#endif
+            // Bound dense prefill scratch while keeping every chunk inside TTFT.
+            if (chunk_prefill && i == 0 && ids.size() > 128) {
+                size_t offset = 0;
+                while (offset + 128 < ids.size()) {
+                    auto chunk = runner.evaluate({ids.begin()+offset, ids.begin()+offset+128}, false);
+                    r.prepare += chunk.prepare; r.build += chunk.build; r.execute += chunk.execute;
+                    r.cleanup += chunk.cleanup;
+                    offset += 128;
+                }
+                s = runner.evaluate({ids.begin()+offset, ids.end()}, generated != 0);
+            } else {
+                s = runner.evaluate(ids, generated != 0);
+            }
         } catch (const std::exception& error) {
             throw std::runtime_error("已完成 " + std::to_string(i) + "/" +
                 std::to_string(steps) + " 步，当前输入 " + std::to_string(ids.size()) +
@@ -352,7 +394,7 @@ void csv_row(std::ostream& csv, const Result& r, size_t repetition, size_t threa
     if (!csv) throw std::runtime_error("写入 CSV 失败");
 }
 
-int benchmark(const Options& o) {
+int benchmark(Options o) {
     if (setenv("INFERLLM_THREADS", std::to_string(o.threads).c_str(), 1) != 0)
         throw std::runtime_error("无法设置 CPU 线程数");
     // report 绕过 QuietOutput，只有 benchmark 自身打印表格。
@@ -407,7 +449,28 @@ int benchmark(const Options& o) {
     const double load_seconds = seconds(load_start, Clock::now());
     std::vector<int32_t> prompt(o.prompt);
     for (size_t i=0; i<prompt.size(); ++i) prompt[i] = static_cast<int32_t>((100+i)%vocab);
-    Runner runner(*model, *backend, gpu.get(), layers, o.prompt+extra);
+    std::unique_ptr<KVStorage> storage = std::make_unique<NaiveKVStorage>();
+#ifdef INFERLLM_FIXED_KV_BENCH
+    const std::string kv_mode = std::getenv("KV_MODE") ? std::getenv("KV_MODE") : "demand";
+    if (!gpu || (kv_mode != "prefetch" && kv_mode != "demand" && kv_mode != "reference"))
+        throw std::runtime_error("expected CUDA and KV_MODE=demand|prefetch|reference");
+    CUDA_F32::quest_experiment_configure(nullptr, nullptr, 64, 2048);
+    if (kv_mode != "reference") o.kv_mode = kv_mode;
+#endif
+    CudaCacheKVStorage* blocks = nullptr;
+    if (o.kv_mode != "resident") {
+        std::unique_ptr<KVPrefetchPolicy> prefetch_policy =
+            o.kv_mode == "prefetch"
+                ? std::unique_ptr<KVPrefetchPolicy>(std::make_unique<NextAccessKVPrefetchPolicy>())
+                : std::unique_ptr<KVPrefetchPolicy>(std::make_unique<NoKVPrefetchPolicy>());
+        auto owner = std::make_unique<CudaCacheKVStorage>(
+            CudaCacheKVStorageConfig{.host_backend=backend.get(), .disk_directory=o.disk_directory},
+            std::make_unique<LRUKVEvictionPolicy>(),
+            std::move(prefetch_policy));
+        blocks = owner.get();
+        storage = std::move(owner);
+    }
+    Runner runner(*model, *backend, gpu.get(), layers, o.prompt+extra, std::move(storage),blocks ? 64 : 0, 2048);
     std::ofstream csv;
     if (!o.csv.empty()) {
         const std::filesystem::path path(o.csv);
@@ -433,15 +496,19 @@ int benchmark(const Options& o) {
         const size_t n = mode == "pp" ? 0 : o.generated;
         for (size_t i=0; i<o.warmup; ++i) {
             report << "预热 " << mode << ' ' << i+1 << '/' << o.warmup << std::endl;
-            (void)run(runner, prompt, n);
+            (void)run(runner, prompt, n, o.kv_mode != "resident");
         }
         std::vector<Result> results;
         for (size_t i=0; i<o.repeats; ++i) {
             report << "测试 " << mode << ' ' << i+1 << '/' << o.repeats << std::endl;
-            auto r = run(runner, prompt, n);
+            auto r = run(runner, prompt, n, o.kv_mode != "resident");
             report << "  wall=" << r.wall*1000 << " ms; build=" << r.build*1000
                    << " ms; execute=" << r.execute*1000 << " ms; sample=" << r.sample*1000
                    << " ms; throughput=" << r.throughput() << " token/s\n";
+            if (blocks) {
+                const auto stats = blocks->stats();
+                report << "KV transfer bytes demand=" << stats.demand_bytes << " prefetch=" << stats.prefetch_bytes << '\n';
+            }
             if (csv.is_open()) csv_row(csv, r, i+1, actual_threads);
             results.push_back(std::move(r));
         }

@@ -1,0 +1,2 @@
+test,run,threads,prompt_tokens,generated_tokens,wall_s,prepare_s,build_s,execute_s,sample_s,cleanup_s,tokens_per_second,ttft_s,decode_tokens_per_second,tpot_ms,request_s,peak_rss_mib,token_checksum,evaluated_tokens
+pg-kv,1,8,4096,512,161.43280936,0.000217345,0.085055803,160.343071148,0.193759613,0.049052365,3.171598153,38.432632452,4.1578848039,240.506903669,161.331660227,3448.1484375,2175891099093211149,4607

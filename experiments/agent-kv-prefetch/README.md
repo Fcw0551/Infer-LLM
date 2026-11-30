@@ -1,5 +1,7 @@
 # Agent 轨迹回放与 KV 预取
 
+[CPU 连续 KV 与 GPU 块池的实机吞吐对照](runtime/README.md)
+
 ## 十题完整回放
 
 本地 Qwen3-0.6B F32 回放同一份 Claude Opus 4.6 + mini-SWE-agent Bash Only 提交里的十道

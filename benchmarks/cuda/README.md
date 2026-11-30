@@ -1,6 +1,6 @@
 # Infer-LLM CUDA benchmark
 
-独立 C++ 入口沿用 CPU benchmark 的计时与 CSV 格式。使用 `cuda:0` 优先、CPU embedding，全部 KV 常驻 GPU；输入与 θ 表由 CPU 持有，调度器负责跨设备复制。引擎代码不因测试而修改。
+独立 C++ 入口沿用 CPU benchmark 的计时与 CSV 格式。使用 `cuda:0` 优先、CPU embedding，默认全部 KV 常驻 GPU；输入与 θ 表由 CPU 持有，调度器负责跨设备复制。
 
 ## 构建与快速检查
 
@@ -17,6 +17,15 @@ ctest --test-dir benchmarks/cuda/build --output-on-failure
 ```
 
 依赖在系统目录时可省略 CMAKE_PREFIX_PATH。当前引擎 CMake 的 CUDA 架构为 89，适配本次 RTX 4060 Laptop；其他显卡应相应调整。需可访问 GPU 的 Linux/WSL 环境。
+
+## CPU、GPU 与磁盘块缓存
+
+普通构建支持 `--kv-mode demand` 和 `--kv-mode prefetch`。加 `--kv-disk-dir DIR` 将已提交的完整块同步写入指定目录的临时块文件。两者使用同一套 Quest 单 token 选块逻辑和全局 LRU。默认每块 64 token，每个 query head 预算 2048 token，GPU 块池为 448 MiB。多 token prefill 使用 dense attention，按 128 token 分批，所有批次均计入 TTFT。每次正式测量会输出块池按需、预取搬入的字节数。
+
+```bash
+benchmarks/cuda/build/inferllm-bench --kv-mode demand --mode pg -p 4096 -n 512 -t 8 --warmup 1 -r 1
+benchmarks/cuda/build/inferllm-bench --kv-mode prefetch --mode pg -p 4096 -n 512 -t 8 --warmup 1 -r 1
+```
 
 ## 四组正式测试
 

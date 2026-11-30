@@ -5,6 +5,30 @@ const char* phase = nullptr;
 int block_size = 0;
 int budget = 0;
 int layer = 0;
+std::FILE* selection_trace = nullptr;
+int selection_call = 0;
+const char* selection_phase = nullptr;
+int selection_layer = 0;
+
+void record_blocks(int length, int heads, int kv_heads, int pages,
+                   const std::vector<uint8_t>* selected) {
+    if (!selection_trace) return;
+    for (int head = 0; head < heads; ++head) {
+        std::fprintf(selection_trace,
+                     "{\"call\":%d,\"phase\":\"%s\",\"position\":%d,\"layer\":%d,"
+                     "\"query_head\":%d,\"kv_head\":%d,\"current_block\":%d,\"blocks\":[",
+                     selection_call, selection_phase, length - 1, selection_layer,
+                     head, head / (heads / kv_heads), pages - 1);
+        bool first = true;
+        for (int page = 0; page < pages; ++page) {
+            if (selected && !(*selected)[head * pages + page]) continue;
+            std::fprintf(selection_trace, "%s%d", first ? "" : ",", page);
+            first = false;
+        }
+        std::fputs("]}\n", selection_trace);
+    }
+    ++selection_layer;
+}
 
 __global__ void bounds(const float* q, const float* k, float* result,
                        int length, int heads, int kv_heads, int dim, int size) {
@@ -70,7 +94,10 @@ cudaError_t select(const float* q, const float* k, float* scores, int length,
     const int size = block_size;
     const int pages = (length + size - 1) / size;
     const int limit = std::min(pages, budget / size);
-    if (limit == pages) return cudaSuccess;
+    if (limit == pages) {
+        record_blocks(length, heads, kv_heads, pages, nullptr);
+        return cudaSuccess;
+    }
     std::vector<float> ranking;
     auto status = ranks(q, k, length, heads, kv_heads, dim, size, stream, ranking);
     if (status != cudaSuccess) return status;
@@ -79,6 +106,7 @@ cudaError_t select(const float* q, const float* k, float* scores, int length,
         auto indices = order(ranking.data() + h * pages, pages, pages - 1);
         for (int i = 0; i < limit; ++i) selected[h * pages + indices[i]] = 1;
     }
+    record_blocks(length, heads, kv_heads, pages, &selected);
     uint8_t* device = nullptr;
     status = cudaMalloc(&device, selected.size());
     if (status != cudaSuccess) return status;
@@ -172,4 +200,11 @@ void quest_experiment_configure(std::FILE* trace, const char* phase, int size, i
     quest_probe::block_size = size;
     quest_probe::budget = budget;
     quest_probe::layer = 0;
+}
+
+void quest_selection_trace(std::FILE* file, int call, const char* phase) {
+    quest_probe::selection_trace = file;
+    quest_probe::selection_call = call;
+    quest_probe::selection_phase = phase;
+    quest_probe::selection_layer = 0;
 }
