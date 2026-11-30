@@ -81,14 +81,15 @@ std::expected<Graph, std::error_code> ModelBase::build_decoder_graph(
 		}
 		KVLayerAccess& access = **result;
 		ap.n_ctx = static_cast<uint32_t>(access.n_past); // 本层已缓存的历史 token 数
-		// ----- 将本轮 KV 写入缓存，取得完整缓存视图 ------（TODO：暂时先做了连续分配，如果后期要支持分页，这里得改，然后算子也得改）
-		Tensor *k_cached = append_kv(g, k_rope, access.writable.k.front().view, access.readable.k.front().view);
-
-		Tensor *v_cached = append_kv(g, v_reshape, access.writable.v.front().view, access.readable.v.front().view);
+        ap.pages = access.pages.get();
+        Tensor *k_cached = append_kv(g, k_rope, access, false);
+        Tensor *v_cached = append_kv(g, v_reshape, access, true);
 
 		// ----- Attention 使用本轮 Q 和完整 KV ------
-		// SDPA / FlashAttention
-		cur = OpFactory::flash_attn(g, q_rope, k_cached, v_cached, ap, "flash_attn_" + std::to_string(i));
+		// 传统全量走 flash_attn，启用 Quest 分页 KV 走 flash_attn_quest
+		cur = ap.pages
+			? OpFactory::flash_attn_quest(g, q_rope, k_cached, v_cached, ap, "flash_attn_quest_" + std::to_string(i))
+			: OpFactory::flash_attn(g, q_rope, k_cached, v_cached, ap, "flash_attn_" + std::to_string(i));
 
 		// reshape，因为flash_attn自动处理了permute了，所以整个qwen3无需permute算子，只要reshape即可
 		cur = OpFactory::reshape(g, cur, {n_embd_head_v * n_head, n_tokens, 1, 1}, "attn_reshape_" + std::to_string(i));
