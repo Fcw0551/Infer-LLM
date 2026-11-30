@@ -27,4 +27,9 @@ benchmarks/**/results/
 __pycache__/
 
 #
-experiments
+/experiments/*
+!/experiments/sparse-attention-accuracy/
+!/experiments/agent-kv-prefetch/
+
+#tests
+tests/
