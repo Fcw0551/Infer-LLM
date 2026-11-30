@@ -13,10 +13,15 @@ option(INFERLLM_WITH_METAL "Build with Metal backend" OFF)
 
 
 # 核心库（src 下的所有 .cpp，除了 main.cpp）
+# 制作静态库 库名libinferllm.a  动态库是SHARED libinferllm.so
 add_library(inferllm STATIC
     src/backends/cpu_backend.cpp
     src/backends/cuda_backend.cpp
+    src/kvcache/KVStorages/cudaCacheKVStorage.cpp
+    src/kvcache/KVStorages/kvObjectCache.cpp
+    src/kvcache/KVStorages/offloadKVStorage.cpp
     src/kvcache/KVStorages/naiveKVStorage.cpp
+    src/kvcache/KVStrategys/blockKVStrategy.cpp
     src/kvcache/KVStrategys/contiguousKVStrategy.cpp
     src/kvcache/kvcacheManager.cpp
     src/kvcache/kvstorage.cpp
@@ -39,15 +44,15 @@ add_library(inferllm STATIC
     src/util.cpp
     
 )
-
+# -I/path/to/Infer-LLM/include
 target_include_directories(inferllm PUBLIC include)
 target_compile_options(inferllm PRIVATE
     "$<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra>"
 )
 
-find_path(PCRE2_INCLUDE_DIR pcre2.h REQUIRED)
-find_library(PCRE2_LIBRARY NAMES pcre2-8 REQUIRED)
-find_package(ICU REQUIRED COMPONENTS uc)
+find_path(PCRE2_INCLUDE_DIR pcre2.h REQUIRED)       # 找到包含 pcre2.h 的目录
+find_library(PCRE2_LIBRARY NAMES pcre2-8 REQUIRED)  # 找到库文件
+find_package(ICU REQUIRED COMPONENTS uc)            # 按包查找依赖
 target_include_directories(inferllm PRIVATE ${PCRE2_INCLUDE_DIR})
 target_link_libraries(inferllm PRIVATE ${PCRE2_LIBRARY} ICU::uc)
 
@@ -67,7 +72,7 @@ if(INFERLLM_WITH_CUDA)
     )
 
     target_link_libraries(inferllm PUBLIC CUDA::cudart)
-    target_compile_definitions(inferllm PRIVATE INFERLLM_WITH_CUDA)
+    target_compile_definitions(inferllm PRIVATE INFERLLM_WITH_CUDA INTERFACE INFERLLM_CUDA_BLOCK_KV)
 endif()
 
 
@@ -77,7 +82,9 @@ target_compile_definitions(inferllm PRIVATE
 
 
 # 主程序
+# 创建可执行文件
 add_executable(inferllm_main src/main.cpp)
+# 给指定目标添加头文件搜索路径、编译选项、宏或链接依赖
 target_link_libraries(inferllm_main PRIVATE inferllm)
 
 # 测试程序
