@@ -51,6 +51,7 @@ std::string op_name(OperationType op) {
         case OperationType::GGML_OP_OUT_PROD:       return "OUT_PROD";
         case OperationType::GGML_OP_SCALE:          return "SCALE";
         case OperationType::GGML_OP_CPY:            return "CPY";
+        case OperationType::GGML_OP_CPY_QUEST:      return "CPY_QUEST";
         case OperationType::GGML_OP_CONT:           return "CONT";
         case OperationType::GGML_OP_RESHAPE:        return "RESHAPE";
         case OperationType::GGML_OP_VIEW:           return "VIEW";
@@ -61,7 +62,8 @@ std::string op_name(OperationType op) {
         case OperationType::GGML_OP_SOFT_MAX:       return "SOFT_MAX";
         case OperationType::GGML_OP_ROPE:           return "ROPE";
         case OperationType::GGML_OP_ARGSORT:        return "ARGSORT";
-        case OperationType::GGML_OP_FLASH_ATTN_EXT: return "FLASH_ATTN_EXT";
+        case OperationType::GGML_OP_FLASH_ATTN_EXT:   return "FLASH_ATTN_EXT";
+        case OperationType::GGML_OP_FLASH_ATTN_QUEST: return "FLASH_ATTN_QUEST";
         case OperationType::GGML_OP_UNARY:          return "UNARY";
         case OperationType::GGML_OP_GLU:            return "GLU";
         default: return "OP_" + std::to_string(static_cast<uint32_t>(op));
