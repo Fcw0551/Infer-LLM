@@ -52,6 +52,7 @@ namespace CUDA_F32
     struct Slot
     {
         std::uint64_t id = 0;           // 当前驻留对象的 StorageId；0 表示空槽位
+        std::size_t layer = 0;          // 所属 Transformer 层号（供 Layer-Dist 驱逐策略使用）
         int valid = 0;                  // K 和 V 共同有效的 token 数 min(valid_k, valid_v)
         int valid_k = 0;                // K 已写入 GPU 槽位的有效 token 数（供 D2D 分两次写 K/V 时跟踪）
         int valid_v = 0;                // V 已写入 GPU 槽位的有效 token 数
@@ -73,6 +74,7 @@ namespace CUDA_F32
             bool is_disk = false;               // true 表示指向 DiskPool 的 mmap 映射区（注销时不走 host free）
             unsigned long long last_access = 0; // 最近一次真实访问逻辑序号（供 L2 CPU->Disk 驱逐策略）
             unsigned long long admitted = 0;    // 进入主机侧逻辑序号（供 L2 CPU->Disk 驱逐策略）
+            std::size_t layer = 0;              // 所属 Transformer 层号（跨写回/落盘持久保留）
         };
 
         size_t byte_limit = 0;                                // GPU 槽位 K+V 总字节硬上限
@@ -81,6 +83,7 @@ namespace CUDA_F32
         KVInclusionMode inclusion = KVInclusionMode::Hybrid;  // 三级缓存包含策略（Inclusive / Exclusive / Hybrid）
         const KVEvictionPolicy *eviction = nullptr;           // 注入的驱逐策略（非拥有，由 CudaCacheKVStorage 持有）
         KVPrefetchPolicy *prefetch = nullptr;                 // 注入的预取策略（非拥有，由 CudaCacheKVStorage 持有；接收 observe/forget）
+        std::size_t total_layers = 0;                         // 模型总层数（供 Layer-Dist 计算循环层距）
         size_t slot_elements = 0;                             // 单个槽位单份 K（或 V）的 float 元素数 = block_tokens * width
         size_t host_bytes = 0;                                // 当前所有 CPU 锁页后备对象占用的总字节数（不含纯 GPU 与磁盘 mmap）
         std::map<Id, Backing> objects{};                      // 表 1：StorageId -> CPU/磁盘后备地址
@@ -104,17 +107,18 @@ namespace CUDA_F32
                                                    MemoryAllocator host_alloc = {},
                                                    KVInclusionMode inclusion = KVInclusionMode::Hybrid,
                                                    const KVEvictionPolicy *eviction = nullptr,
-                                                   KVPrefetchPolicy *prefetch = nullptr);
+                                                   KVPrefetchPolicy *prefetch = nullptr,
+                                                   std::size_t total_layers = 0);
         void init_slots(size_t elements);
         void release_kv_buffers() noexcept;
         ~ObjectCache();
 
         // 2. 对象登记 / 首次 GPU 开槽及其子函数
         // 首次直接在 GPU 槽位开辟对象（不预先开辟 CPU 锁页内存）；槽位满时按驱逐策略写回旧对象到 CPU
-        bool register_gpu_object(Id id, void **out_k, void **out_v) noexcept;
+        bool register_gpu_object(Id id, void **out_k, void **out_v, std::size_t layer = 0) noexcept;
         // 登记一个新 StorageId 和它的 CPU K/V 源地址，后续按需加载或预取时使用
-        void register_host_object(Id id, void *k, void *v);
-        int select_eviction_slot(const std::set<Id> &pinned) const;
+        void register_host_object(Id id, void *k, void *v, std::size_t layer = 0);
+        int select_eviction_slot(const std::set<Id> &pinned, std::size_t current_layer = 0) const;
         void writeback_slot(int index);
         void *alloc_host_buf(size_t bytes);
         void free_host_buf(void *p) noexcept;

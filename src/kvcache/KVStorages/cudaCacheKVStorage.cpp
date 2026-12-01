@@ -120,7 +120,7 @@ std::expected<StorageId, std::error_code> CudaCacheKVStorage::alloc(std::size_t 
             };
         }
         // 初始化共享池子
-        _impl->pool = CUDA_F32::ObjectCache::create(_config.gpu_bytes, elements, dev_alloc, host_alloc, _config.inclusion_mode, _eviction.get(), _prefetch.get());
+        _impl->pool = CUDA_F32::ObjectCache::create(_config.gpu_bytes, elements, dev_alloc, host_alloc, _config.inclusion_mode, _eviction.get(), _prefetch.get(), _layers.size());
         if (!_impl->pool)
             return error(std::errc::not_enough_memory);
         _impl->slot_tokens = tokens;                    // 确定共享池子一个槽有多少token
@@ -132,7 +132,7 @@ std::expected<StorageId, std::error_code> CudaCacheKVStorage::alloc(std::size_t 
         const auto id = _next_storage_id++;     // 取出来存储层的id标识
         void *k = nullptr;
         void *v = nullptr;
-        if (!_impl->pool->register_gpu_object(id, &k, &v))
+        if (!_impl->pool->register_gpu_object(id, &k, &v, layer))
             return error(std::errc::not_enough_memory);
         try {
             _states.emplace(id, StorageState{.object = {id, _backend_layer[layer], tokens, k, v}, .layer = layer});
@@ -142,7 +142,7 @@ std::expected<StorageId, std::error_code> CudaCacheKVStorage::alloc(std::size_t 
             throw;
         }
         // 若上面 GPU 槽位满并把旧块写回了 CPU，检查 L2 CPU 预算并按需淘汰已封口冷块落盘
-        if (auto r = enforce_cpu_budget(id); !r) {
+        if (auto r = enforce_cpu_budget(id, 0, layer); !r) {
             destroy_object(id);
             _states.erase(id);
             return std::unexpected(r.error());
@@ -151,7 +151,7 @@ std::expected<StorageId, std::error_code> CudaCacheKVStorage::alloc(std::size_t 
     }
 
     // cpu分配前先尝试腾出 L2 预算，避免无谓的峰值内存抖动
-    if (auto r = enforce_cpu_budget(kInvalidStorageId, bytes); !r)
+    if (auto r = enforce_cpu_budget(kInvalidStorageId, bytes, layer); !r)
         return std::unexpected(r.error());
 
     // cpu分配
@@ -184,7 +184,7 @@ std::expected<StorageId, std::error_code> CudaCacheKVStorage::alloc(std::size_t 
     };
     try {
         _states.emplace(id, StorageState{.object = {id, _backend_layer[layer], tokens, data, v}, .layer = layer});
-        _impl->pool->register_host_object(id, data, v);
+        _impl->pool->register_host_object(id, data, v, layer);
     } catch (...) {
         rollback();
         throw;
@@ -197,11 +197,12 @@ std::expected<void, std::error_code> CudaCacheKVStorage::seal(StorageId id){
     auto r = KVStorage::seal(id);
     if (!r)
         return r;
-    return enforce_cpu_budget(); // TODO
+    const auto st = _states.find(id);
+    return enforce_cpu_budget(kInvalidStorageId, 0, st != _states.end() ? st->second.layer : 0);
 }
 
 // 若开启了磁盘卸载且 CPU 锁页占用超出 cpu_bytes，按驱逐策略把已封口且空闲的冷对象卸载到磁盘
-std::expected<void, std::error_code> CudaCacheKVStorage::enforce_cpu_budget(StorageId protected_id, std::size_t extra_bytes){
+std::expected<void, std::error_code> CudaCacheKVStorage::enforce_cpu_budget(StorageId protected_id, std::size_t extra_bytes, std::size_t current_layer){
     if (_config.disk_directory.empty() || !_impl->pool)
         return {};
     // 查询当前常驻 CPU 锁页内存的总字节数（O(1)，不含纯 GPU 与已落盘对象）
@@ -229,11 +230,13 @@ std::expected<void, std::error_code> CudaCacheKVStorage::enforce_cpu_budget(Stor
                 .writeback_bytes = already_on_disk ? 0 : info.bytes,
                 .last_access_order = info.last_access_order,
                 .admission_order = info.admission_order,
+                .layer = st->second.layer,
             });
         }
         if (candidates.empty())
             break;
-        auto victim = _eviction->select_victim(candidates);
+        auto victim = _eviction->select_victim(
+            candidates, KVEvictionContext{.current_layer = current_layer, .total_layers = _layers.size()});
         if (!victim)
             break;
         if (auto r = persist_impl(*victim, /*drop_cpu_copy=*/true); !r)
@@ -311,7 +314,8 @@ std::expected<void, std::error_code> CudaCacheKVStorage::persist_impl(StorageId 
 
 // 共享对象缓存在 Attention 选出对象后按需加载，acquire 阶段只做 L2 CPU 预算巡检（非超限时 O(1) 返回）
 std::expected<void, std::error_code> CudaCacheKVStorage::prepare_object(const KVObjectAccessRequest &request){
-    return enforce_cpu_budget(request.id);
+    const auto st = _states.find(request.id);
+    return enforce_cpu_budget(request.id, 0, st != _states.end() ? st->second.layer : 0);
 }
 
 
@@ -322,9 +326,10 @@ std::expected<void, std::error_code> CudaCacheKVStorage::evict(StorageId id){
         return error(std::errc::invalid_argument);
     if (st->second.active_users)
         return error(std::errc::device_or_resource_busy);
+    const std::size_t layer = st->second.layer;
     if (_impl->pool && !_impl->pool->evict(id))
         return error(std::errc::io_error);
-    return enforce_cpu_budget();
+    return enforce_cpu_budget(kInvalidStorageId, 0, layer);
 }
 
 
@@ -387,7 +392,7 @@ std::expected<void, std::error_code> CudaCacheKVStorage::persist(StorageId) {
 std::expected<void, std::error_code> CudaCacheKVStorage::persist_impl(StorageId, bool) {
     return {};
 }
-std::expected<void, std::error_code> CudaCacheKVStorage::enforce_cpu_budget(StorageId, std::size_t) {
+std::expected<void, std::error_code> CudaCacheKVStorage::enforce_cpu_budget(StorageId, std::size_t, std::size_t) {
     return {};
 }
 std::expected<void, std::error_code> CudaCacheKVStorage::prepare_object(const KVObjectAccessRequest &) {

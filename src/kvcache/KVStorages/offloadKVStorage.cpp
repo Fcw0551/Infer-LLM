@@ -583,8 +583,13 @@ std::expected<void, std::error_code> OffloadKVStorage::make_room(Backend &backen
             .writeback_bytes = wb_bytes,
             .last_access_order = copies.last_access_order,
             .admission_order = copies.admission_order,
+            .layer = st->second.layer,
         });
     }
+
+    const std::size_t current_layer =
+        (protected_id != kInvalidStorageId && _states.contains(protected_id)) ? _states.at(protected_id).layer : 0;
+    const KVEvictionContext evict_ctx{.current_layer = current_layer, .total_layers = _layers.size()};
 
     // 2. 空间不够时逐个按策略驱逐，每次减少 used 后立即复查是否够用
     while (required > budget->resident_bytes - used)
@@ -592,7 +597,7 @@ std::expected<void, std::error_code> OffloadKVStorage::make_room(Backend &backen
         if (!_eviction || candidates.empty())
             return error(std::errc::not_enough_memory);
         // 从候选者当中挑选一个应该被驱逐掉的
-        auto victim = _eviction->select_victim(candidates);
+        auto victim = _eviction->select_victim(candidates, evict_ctx);
         if (!victim)
             return error(std::errc::not_enough_memory);
         auto cit = std::find_if(candidates.begin(), candidates.end(),

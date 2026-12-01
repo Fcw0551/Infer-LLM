@@ -15,13 +15,41 @@
 #include <cuda_runtime_api.h>
 int main(int argc, char** argv){
     //--kv=resident     默认模式，KV 全量常驻 GPU
-    //--kv=demand 	    CPU 按块保存 KV，GPU 按需加载 Quest 选中的块，全局 LRU 驱逐
-    // --kv=prefetch    在相同块池上，提前加载同层上一 token 选中的完整块
-    const std::string_view kv_mode = argc >= 2 ? argv[1] : "--kv=resident";
+    //--kv=demand 	    CPU 按块保存 KV，GPU 按需加载 Quest 选中的块，默认 LRU 驱逐
+    //--kv=prefetch     在相同块池上，按预取策略提前加载下一层预计使用的完整块
+    //--kv-eviction=lru|layer-dist  驱逐策略：lru（默认）或 layer-dist（层距循环驱逐）
+    std::string_view kv_mode = "--kv=resident";
+    std::string_view kv_eviction = "lru";
     std::string disk_dir;
-    if (argc == 3 && std::string_view(argv[2]).starts_with("--kv-disk-dir=")) disk_dir=argv[2]+14;
-    if ((argc == 3 && (disk_dir.empty() || kv_mode == "--kv=resident")) || argc > 3 || (kv_mode != "--kv=resident" && kv_mode != "--kv=demand" && kv_mode != "--kv=prefetch")) {
-        std::cerr << "usage: inferllm_main [--kv=resident|--kv=demand|--kv=prefetch] [--kv-disk-dir=DIR]\n";
+    bool kv_mode_set = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view arg(argv[i]);
+        if (arg == "--kv=resident" || arg == "--kv=demand" || arg == "--kv=prefetch") {
+            if (kv_mode_set) {
+                std::cerr << "usage: inferllm_main [--kv=resident|--kv=demand|--kv=prefetch] [--kv-eviction=lru|--kv-eviction=layer-dist] [--kv-disk-dir=DIR]\n";
+                return 1;
+            }
+            kv_mode = arg;
+            kv_mode_set = true;
+        } else if (arg.starts_with("--kv-eviction=")) {
+            kv_eviction = arg.substr(14);
+            if (kv_eviction != "lru" && kv_eviction != "layer-dist") {
+                std::cerr << "usage: inferllm_main [--kv=resident|--kv=demand|--kv=prefetch] [--kv-eviction=lru|--kv-eviction=layer-dist] [--kv-disk-dir=DIR]\n";
+                return 1;
+            }
+        } else if (arg.starts_with("--kv-disk-dir=")) {
+            disk_dir = std::string(arg.substr(14));
+            if (disk_dir.empty()) {
+                std::cerr << "usage: inferllm_main [--kv=resident|--kv=demand|--kv=prefetch] [--kv-eviction=lru|--kv-eviction=layer-dist] [--kv-disk-dir=DIR]\n";
+                return 1;
+            }
+        } else {
+            std::cerr << "usage: inferllm_main [--kv=resident|--kv=demand|--kv=prefetch] [--kv-eviction=lru|--kv-eviction=layer-dist] [--kv-disk-dir=DIR]\n";
+            return 1;
+        }
+    }
+    if (!disk_dir.empty() && kv_mode == "--kv=resident") {
+        std::cerr << "usage: inferllm_main [--kv=resident|--kv=demand|--kv=prefetch] [--kv-eviction=lru|--kv-eviction=layer-dist] [--kv-disk-dir=DIR]\n";
         return 1;
     }
     // ----------------------------- 后端模块 --------------------------------------------
@@ -194,13 +222,16 @@ int main(int argc, char** argv){
     else {
 #ifdef INFERLLM_CUDA_BLOCK_KV
         // 分块模式：通过 KVEvictionPolicy + KVPrefetchPolicy 统一注入策略
+        std::unique_ptr<KVEvictionPolicy> eviction_policy = kv_eviction == "layer-dist"
+                ? std::unique_ptr<KVEvictionPolicy>(std::make_unique<LayerDistKVEvictionPolicy>())
+                : std::unique_ptr<KVEvictionPolicy>(std::make_unique<LRUKVEvictionPolicy>());
         std::unique_ptr<KVPrefetchPolicy> prefetch_policy = kv_mode == "--kv=prefetch"
                 ? std::unique_ptr<KVPrefetchPolicy>(std::make_unique<HistoryWindowKVPrefetchPolicy>())
                 : std::unique_ptr<KVPrefetchPolicy>(std::make_unique<NoKVPrefetchPolicy>());
         
         strategy = std::make_unique<BlockKVStrategy>(std::make_unique<CudaCacheKVStorage>(
             CudaCacheKVStorageConfig{.host_backend=cpu_backend.get(), .disk_directory=disk_dir},
-            std::make_unique<LRUKVEvictionPolicy>(),
+            std::move(eviction_policy),
             std::move(prefetch_policy)));       // 底层 CudaCacheKVStorage 通过 Backend 分配内存并管理对象与策略
 #else
         std::cerr << "CUDA block KV requires a CUDA build\n";

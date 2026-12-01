@@ -47,7 +47,7 @@ double seconds(Clock::time_point a, Clock::time_point b) {
 
 struct Options {
     std::string model = BENCH_DEFAULT_MODEL;
-    std::string mode = "all", csv, profile, backend = "cuda:0", kv_mode = "resident", disk_directory;
+    std::string mode = "all", csv, profile, backend = "cuda:0", kv_mode = "resident", kv_eviction = "lru", disk_directory;
     size_t prompt = 16, generated = 8, repeats = 3, warmup = 1, threads = 0;
     bool help = false;
 };
@@ -72,6 +72,7 @@ Options parse(int argc, char** argv) {
         if (key == "--model" || key == "-m") o.model = value;
         else if (key == "--kv-disk-dir") o.disk_directory = value;
         else if (key == "--kv-mode") o.kv_mode = value;
+        else if (key == "--kv-eviction") o.kv_eviction = value;
         else if (key == "--backend") o.backend = value;
         else if (key == "--profile") o.profile = value;
         else if (key == "--mode") o.mode = value;
@@ -85,6 +86,8 @@ Options parse(int argc, char** argv) {
     }
     if (o.kv_mode != "resident" && o.kv_mode != "demand" && o.kv_mode != "prefetch")
         throw std::runtime_error("--kv-mode must be resident, demand or prefetch");
+    if (o.kv_eviction != "lru" && o.kv_eviction != "layer-dist")
+        throw std::runtime_error("--kv-eviction must be lru or layer-dist");
     if (!o.disk_directory.empty() && o.kv_mode=="resident") throw std::runtime_error("disk pool requires block KV");
     if (o.kv_mode != "resident" && o.backend != "cuda:0")
         throw std::runtime_error("KV block offload requires CUDA");
@@ -111,6 +114,7 @@ void help() {
               << "  -m, --model PATH          模型 GGUF，默认仓库内 Qwen3-0.6B-F32\n"
               << "  --mode pp|pg|all          输入处理 / 连续生成 / 两者，默认 all\n"
               << "  --kv-mode MODE           resident (default), demand, prefetch\n"
+              << "  --kv-eviction POLICY     lru (default), layer-dist\n"
               << "  --kv-disk-dir DIR        write committed full blocks to a temporary file in DIR\n"
               << "  --profile NAME           p32=32/128, p64=64/128, p128=128/128, p256=256/128\n"
               << "  -p, --prompt-tokens N     合成输入 token 数，默认 16\n"
@@ -456,16 +460,26 @@ int benchmark(Options o) {
         throw std::runtime_error("expected CUDA and KV_MODE=demand|prefetch|reference");
     CUDA_F32::quest_experiment_configure(nullptr, nullptr, 64, 2048);
     if (kv_mode != "reference") o.kv_mode = kv_mode;
+    if (const char* env_ev = std::getenv("KV_EVICTION")) {
+        std::string ev(env_ev);
+        if (ev == "layer_dist") ev = "layer-dist";
+        if (ev != "lru" && ev != "layer-dist") throw std::runtime_error("invalid KV_EVICTION");
+        o.kv_eviction = ev;
+    }
 #endif
     CudaCacheKVStorage* blocks = nullptr;
     if (o.kv_mode != "resident") {
+        std::unique_ptr<KVEvictionPolicy> eviction_policy =
+            o.kv_eviction == "layer-dist"
+                ? std::unique_ptr<KVEvictionPolicy>(std::make_unique<LayerDistKVEvictionPolicy>())
+                : std::unique_ptr<KVEvictionPolicy>(std::make_unique<LRUKVEvictionPolicy>());
         std::unique_ptr<KVPrefetchPolicy> prefetch_policy =
             o.kv_mode == "prefetch"
                 ? std::unique_ptr<KVPrefetchPolicy>(std::make_unique<HistoryWindowKVPrefetchPolicy>())
                 : std::unique_ptr<KVPrefetchPolicy>(std::make_unique<NoKVPrefetchPolicy>());
         auto owner = std::make_unique<CudaCacheKVStorage>(
             CudaCacheKVStorageConfig{.host_backend=backend.get(), .disk_directory=o.disk_directory},
-            std::make_unique<LRUKVEvictionPolicy>(),
+            std::move(eviction_policy),
             std::move(prefetch_policy));
         blocks = owner.get();
         storage = std::move(owner);

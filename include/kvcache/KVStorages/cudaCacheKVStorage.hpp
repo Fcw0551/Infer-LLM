@@ -63,7 +63,7 @@ private:
     // 将对象写盘并按 drop_cpu_copy 决定是否切换后备地址并释放 CPU 锁页内存
     std::expected<void, std::error_code> persist_impl(StorageId id, bool drop_cpu_copy);
     // 若开启了磁盘卸载且 CPU 锁页占用超出 cpu_bytes，按驱逐策略把已封口且空闲的冷对象卸载到磁盘
-    std::expected<void, std::error_code> enforce_cpu_budget(StorageId protected_id = kInvalidStorageId, std::size_t extra_bytes = 0);
+    std::expected<void, std::error_code> enforce_cpu_budget(StorageId protected_id = kInvalidStorageId, std::size_t extra_bytes = 0, std::size_t current_layer = 0);
 
 
     // std::unordered_map<StorageId, StorageState> _states;

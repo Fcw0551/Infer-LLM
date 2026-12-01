@@ -37,16 +37,34 @@ int main(int argc, char** argv) try {
     check(model->load_weight(), "weights");
     check(model->plan_weights_placement({gpu.get(), cpu.get()},
           PlacementConfig{.n_ctx = static_cast<uint32_t>(capacity)}), "placement");
-    bool prefetch = false;
     std::unique_ptr<KVStorage> storage = std::make_unique<NaiveKVStorage>();
 #ifdef INFERLLM_QUEST_OFFLOAD
-    OffloadKVStorage* blocks = nullptr;
+    CudaCacheKVStorage* blocks = nullptr;
     const std::string mode = std::getenv("KV_MODE") ? std::getenv("KV_MODE") : "reference";
     if (mode != "reference") {
         if (mode != "demand" && mode != "prefetch") throw std::runtime_error("invalid KV_MODE");
         size_t mib = std::stoul(std::getenv("KV_MIB") ? std::getenv("KV_MIB") : "448");
-        prefetch = mode == "prefetch";
-        auto owner = std::make_unique<OffloadKVStorage>(OffloadKVPoolConfig{.gpu_bytes=mib << 20});
+        const std::string eviction_name = std::getenv("KV_EVICTION") ? std::getenv("KV_EVICTION") : "lru";
+        if (eviction_name != "lru" && eviction_name != "layer-dist" && eviction_name != "layer_dist")
+            throw std::runtime_error("invalid KV_EVICTION");
+        const std::string alloc_name = std::getenv("KV_FIRST_ALLOC") ? std::getenv("KV_FIRST_ALLOC") : "gpu";
+        if (alloc_name != "gpu" && alloc_name != "cpu")
+            throw std::runtime_error("invalid KV_FIRST_ALLOC");
+        std::unique_ptr<KVEvictionPolicy> eviction_policy =
+            (eviction_name == "layer-dist" || eviction_name == "layer_dist")
+                ? std::unique_ptr<KVEvictionPolicy>(std::make_unique<LayerDistKVEvictionPolicy>())
+                : std::unique_ptr<KVEvictionPolicy>(std::make_unique<LRUKVEvictionPolicy>());
+        std::unique_ptr<KVPrefetchPolicy> prefetch_policy =
+            mode == "prefetch"
+                ? std::unique_ptr<KVPrefetchPolicy>(std::make_unique<HistoryWindowKVPrefetchPolicy>())
+                : std::unique_ptr<KVPrefetchPolicy>(std::make_unique<NoKVPrefetchPolicy>());
+        CudaCacheKVStorageConfig cfg{
+            .host_backend = cpu.get(),
+            .gpu_bytes = mib << 20,
+            .first_alloc = alloc_name == "cpu" ? KVFristAllocPlacement::CPU : KVFristAllocPlacement::LayerBackend,
+        };
+        auto owner = std::make_unique<CudaCacheKVStorage>(
+            std::move(cfg), std::move(eviction_policy), std::move(prefetch_policy));
         blocks = owner.get();
         storage = std::move(owner);
     }
@@ -60,7 +78,7 @@ int main(int argc, char** argv) try {
 #ifdef INFERLLM_QUEST_OFFLOAD
     if (blocks) page_tokens=block;
 #endif
-    Runner runner(*model, *cpu, gpu.get(), layers, capacity, std::move(storage),page_tokens,budget,prefetch);
+    Runner runner(*model, *cpu, gpu.get(), layers, capacity, std::move(storage), page_tokens, budget);
     auto trace = std::unique_ptr<std::FILE, decltype(&std::fclose)>(std::fopen(argv[2], "w"), &std::fclose);
     if (!trace) throw std::runtime_error("cannot open Quest trace");
     runner.begin_request();
