@@ -1085,7 +1085,7 @@ namespace CUDA_F32
         // ---------- 路径 B：Prefill 全量分页 Attention（无需拼接 dense_k / dense_v） ----------
 
         cudaError_t prefill(const KVPageTableView &view, const float *q, float *out, int n_tokens_q, int n_tokens_kv,
-                            int heads, int kv_heads, int dim, float scale, const AttnParams &params, cudaStream_t stream)
+                            int heads, int kv_heads, int dim, float scale, int layer, const AttnParams &params, cudaStream_t stream)
         {
             auto &cache = *view.cache;
             const int size = static_cast<int>(view.page_tokens ? view.page_tokens : view.context_capacity);
@@ -1095,7 +1095,12 @@ namespace CUDA_F32
             // 单层总页数超过显存槽位上限时，退回临时连续缓冲兜底（算完立刻释放）
             if (size <= 0 || size_t(size) * width != cache.slot_elements || cache.slots.empty() ||
                 static_cast<size_t>(pages) > cache.slots.size())
-                return prefill_dense_fallback(view, q, out, n_tokens_q, n_tokens_kv, heads, kv_heads, dim, scale, params, stream);
+            {
+                cudaError_t err = prefill_dense_fallback(view, q, out, n_tokens_q, n_tokens_kv, heads, kv_heads, dim, scale, params, stream);
+                if (err == cudaSuccess && view.page_tokens && view.layers > 0 && layer == static_cast<int>(view.layers) - 1)
+                    prefetch_layer(cache, 0, size, width);
+                return err;
+            }
 
             // 1. 等待本轮 compute_cpy_quest 新写入的 K/V 完成，再由 copy_stream 按需补齐缺页
             checked(cudaStreamSynchronize(stream));
@@ -1133,6 +1138,10 @@ namespace CUDA_F32
             launch_paged_attention(q, cache, scores_ptr, out, map_buffer.ptr, 0,
                                    n_tokens_q, n_tokens_kv, heads, kv_heads, dim, scale, size, params, stream);
             checked(cudaStreamSynchronize(stream));
+
+            // 4. Prefill 最后一层算完后，趁 final_norm / logits / 采样与下一轮第 0 层 QKV 计算空档，提前预取第 0 层热块
+            if (view.page_tokens && view.layers > 0 && layer == static_cast<int>(view.layers) - 1)
+                prefetch_layer(cache, 0, size, width);
             return cudaSuccess;
         }
 
@@ -1285,7 +1294,7 @@ namespace CUDA_F32
             }
         }
 
-        // 子步骤 3：记录本层选中的完整历史页（不含未写满尾页），把下一层上步选中页交给 KVPrefetchPolicy 后台预取
+        // 子步骤 3：记录本层选中的完整历史页（不含未写满尾页），并触发下一层后台异步预取
         void prefetch_next_layer(ObjectCache &cache, History &h, const KVPageTableView &view,
                                  int layer, int length, int size, int width, const std::set<int> &required)
         {
@@ -1294,9 +1303,15 @@ namespace CUDA_F32
                 if (page < length / size)
                     h.previous.push_back(view.ids[page]);
 
-            if (!cache.prefetch)
+            prefetch_layer(cache, (layer + 1) % view.layers, size, width);
+        }
+
+        // 将目标层上次记录的完整历史页交给 KVPrefetchPolicy 后台异步预取（供 Prefill 末层预热第 0 层与 Decode 层间预取共用）
+        void prefetch_layer(ObjectCache &cache, int target_layer, int size, int width) const
+        {
+            if (!cache.prefetch || size <= 0)
                 return;
-            auto it = history.find((layer + 1) % view.layers);
+            auto it = history.find(target_layer);
             if (it == history.end() || it->second.previous.empty())
                 return;
 
@@ -1397,7 +1412,7 @@ namespace CUDA_F32
 #endif
             if (n_tokens_q == 1 && view.page_tokens)
                 return state->decode(view, q_base, dst_base, n_tokens_kv, n_heads, n_heads_kv, head_dim, scale, src1->layer, p, stream);
-            return state->prefill(view, q_base, dst_base, n_tokens_q, n_tokens_kv, n_heads, n_heads_kv, head_dim, scale, p, stream);
+            return state->prefill(view, q_base, dst_base, n_tokens_q, n_tokens_kv, n_heads, n_heads_kv, head_dim, scale, src1->layer, p, stream);
         }
         catch (cudaError_t error)
         {
