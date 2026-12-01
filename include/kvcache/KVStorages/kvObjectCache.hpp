@@ -80,7 +80,7 @@ namespace CUDA_F32
         MemoryAllocator host_allocator{};                     // CPU 锁页内存分配回调（对接 CPUBackend::alloc_pinned）
         KVInclusionMode inclusion = KVInclusionMode::Hybrid;  // 三级缓存包含策略（Inclusive / Exclusive / Hybrid）
         const KVEvictionPolicy *eviction = nullptr;           // 注入的驱逐策略（非拥有，由 CudaCacheKVStorage 持有）
-        const KVPrefetchPolicy *prefetch = nullptr;           // 注入的预取策略（非拥有，由 CudaCacheKVStorage 持有）
+        KVPrefetchPolicy *prefetch = nullptr;                 // 注入的预取策略（非拥有，由 CudaCacheKVStorage 持有；接收 observe/forget）
         size_t slot_elements = 0;                             // 单个槽位单份 K（或 V）的 float 元素数 = block_tokens * width
         size_t host_bytes = 0;                                // 当前所有 CPU 锁页后备对象占用的总字节数（不含纯 GPU 与磁盘 mmap）
         std::map<Id, Backing> objects{};                      // 表 1：StorageId -> CPU/磁盘后备地址
@@ -104,7 +104,7 @@ namespace CUDA_F32
                                                    MemoryAllocator host_alloc = {},
                                                    KVInclusionMode inclusion = KVInclusionMode::Hybrid,
                                                    const KVEvictionPolicy *eviction = nullptr,
-                                                   const KVPrefetchPolicy *prefetch = nullptr);
+                                                   KVPrefetchPolicy *prefetch = nullptr);
         void init_slots(size_t elements);
         void release_kv_buffers() noexcept;
         ~ObjectCache();
@@ -121,7 +121,11 @@ namespace CUDA_F32
 
         // 3. 运行期按需加载与投机预取
         void load(Id id, int tokens, int width, const std::set<Id> &pinned, bool speculative);
-        std::size_t run_prefetch(const KVPrefetchContext &context, int width);
+        void observe_access(const KVAccessObservation &observation);
+        // active_pinned：当前计算流仍在读取的槽位集合（如第 L 层），只要总容量装得下就合并锁定、避免阻塞等待 compute_stream
+        std::size_t run_prefetch(const KVPrefetchContext &context, int width,
+                                 const std::set<Id> *active_pinned = nullptr,
+                                 cudaStream_t compute_stream = nullptr);
 
         // 4. 复制流同步、后备地址管理与 L2 预算查询
         void wait_copies() noexcept;

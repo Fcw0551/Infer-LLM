@@ -461,7 +461,7 @@ int benchmark(Options o) {
     if (o.kv_mode != "resident") {
         std::unique_ptr<KVPrefetchPolicy> prefetch_policy =
             o.kv_mode == "prefetch"
-                ? std::unique_ptr<KVPrefetchPolicy>(std::make_unique<NextAccessKVPrefetchPolicy>())
+                ? std::unique_ptr<KVPrefetchPolicy>(std::make_unique<HistoryWindowKVPrefetchPolicy>())
                 : std::unique_ptr<KVPrefetchPolicy>(std::make_unique<NoKVPrefetchPolicy>());
         auto owner = std::make_unique<CudaCacheKVStorage>(
             CudaCacheKVStorageConfig{.host_backend=backend.get(), .disk_directory=o.disk_directory},

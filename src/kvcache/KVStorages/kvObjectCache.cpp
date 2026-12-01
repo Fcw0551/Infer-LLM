@@ -21,7 +21,7 @@ namespace CUDA_F32
     // 创建缓存对象并一次性切分 GPU 槽位大数组与异步复制流
     std::unique_ptr<ObjectCache> ObjectCache::create(size_t bytes, size_t slot_elements, MemoryAllocator device_alloc, MemoryAllocator host_alloc,
                                                      KVInclusionMode inclusion, const KVEvictionPolicy *eviction,
-                                                     const KVPrefetchPolicy *prefetch){
+                                                     KVPrefetchPolicy *prefetch){
         std::unique_ptr<ObjectCache> pool(new ObjectCache{
             .byte_limit = bytes,                // 能够用多少上限字节
             .allocator = device_alloc,
@@ -326,21 +326,70 @@ namespace CUDA_F32
         }
     }
 
+    // 上报算子的真实选块观测给注入的 KVPrefetchPolicy
+    void ObjectCache::observe_access(const KVAccessObservation &observation){
+        if (prefetch)
+            prefetch->observe(observation);
+    }
+
     // 消费注入的 KVPrefetchPolicy 建议，在 copy_stream 上投机加载对象（speculative=true）
-    std::size_t ObjectCache::run_prefetch(const KVPrefetchContext &context, int width){
+    // 当传入 active_pinned（如第 L 层仍在读的槽位）且槽位池能同时装下两层集合时，免去 cudaStreamSynchronize(compute_stream)
+    std::size_t ObjectCache::run_prefetch(const KVPrefetchContext &context, int width,
+                                          const std::set<Id> *active_pinned, cudaStream_t compute_stream){
         if (!prefetch || !slot_elements || width <= 0)
             return 0;
         auto planned = prefetch->plan(context);
         if (planned.empty())
             return 0;
-        // 保护本批计划预取的对象，防止同一批后一个预取把前一个刚预取的挤掉
-        std::set<Id> pinned;
-        for (const auto &req : planned)
-            pinned.insert(req.id);
-        std::size_t completed = 0;
+
+        // 去重并过滤非法对象；同时记录哪些块已在 GPU 且有效，避免无谓拷贝与同步
+        std::vector<KVPrefetchRequest> valid_planned;
+        valid_planned.reserve(planned.size());
+        std::set<Id> planned_ids;
+        bool has_missing = false;
         for (const auto &req : planned)
         {
-            if (!req.history_tokens || !objects.contains(req.id))
+            if (!req.history_tokens || !objects.contains(req.id) || !planned_ids.insert(req.id).second)
+                continue;
+            valid_planned.push_back(req);
+            if (auto it = resident.find(req.id); it == resident.end() ||
+                slots[it->second].valid < static_cast<int>(req.history_tokens))
+                has_missing = true;
+        }
+        if (!has_missing)
+            return 0;
+
+        // 极端小池连本批高优先级目标自身都装不下时，只截取前 slots.size() 个（策略已按优先级排序）
+        if (valid_planned.size() > slots.size())
+        {
+            valid_planned.resize(slots.size());
+            planned_ids.clear();
+            for (const auto &req : valid_planned)
+                planned_ids.insert(req.id);
+        }
+
+        // 优先合并锁定「下一层计划集 ∪ 当前层正在读的 active_pinned」，驱逐时天然只踢已算完的 L-1 / L-2 等旧层
+        std::set<Id> pinned = planned_ids;
+        if (active_pinned && !active_pinned->empty())
+        {
+            std::set<Id> combined = planned_ids;
+            combined.insert(active_pinned->begin(), active_pinned->end());
+            if (combined.size() <= slots.size())
+            {
+                pinned = std::move(combined);
+            }
+            else if (compute_stream)
+            {
+                // 极端小池放不下两层并集时，先同步 compute_stream 等本层算完，再释放 active_pinned
+                checked(cudaStreamSynchronize(compute_stream));
+            }
+        }
+
+        std::size_t completed = 0;
+        for (const auto &req : valid_planned)
+        {
+            if (auto it = resident.find(req.id); it != resident.end() &&
+                slots[it->second].valid >= static_cast<int>(req.history_tokens))
                 continue;
             load(req.id, static_cast<int>(req.history_tokens), width, pinned, true);
             ++completed;
@@ -429,6 +478,8 @@ namespace CUDA_F32
     void *ObjectCache::unregister(Id id) noexcept{
         wait_copies();
         forget(id);
+        if (prefetch)
+            prefetch->forget(id);
         void *host_k = nullptr;
         if (auto it = objects.find(id); it != objects.end())
         {

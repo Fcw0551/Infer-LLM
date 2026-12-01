@@ -720,13 +720,12 @@ namespace CUDA_F32
             }
         };
 
-        // 单层在一条序列中的 Quest 稀疏注意力历史状态
+        // 单层在一条序列中的 Quest 稀疏注意力摘要状态（预取历史由 KVPrefetchPolicy 自行维护）
         struct History
         {
-            int summarized = 0;                  // 已经计算过 min/max 摘要的 token 前缀长度
-            Buffer<float> low, high;             // 每页每个 KV 维度的最小值 / 最大值摘要向量 [max_pages, kv_heads*dim]
-            std::uint64_t first_id = 0;          // 第 0 页的 StorageId，用于检测序列是否已重置/切换
-            std::vector<std::uint64_t> previous; // 上一步 decode 选中的完整历史页 StorageId（作为下一步预取候选）
+            int summarized = 0;         // 已经计算过 min/max 摘要的 token 前缀长度
+            Buffer<float> low, high;    // 每页每个 KV 维度的最小值 / 最大值摘要向量 [max_pages, kv_heads*dim]
+            std::uint64_t first_id = 0; // 第 0 页的 StorageId，用于检测序列是否已重置/切换
         };
 
         // 等待异步复制流 copy_stream 完成所有在途 H2D/D2H 搬运，并累计等待耗时
@@ -1054,7 +1053,6 @@ namespace CUDA_F32
             {
                 h.first_id = view.ids.front();
                 h.summarized = 0;
-                h.previous.clear();
             }
             // 情况 2：写入位置回退到了已建摘要的区间内部 -> min/max 无法撤销旧值，把被改写页整页作废，
             // 回退到该页起始 token，留给后续 decode() 的 ensure_summaries 从页头重新扫描缓存重建
@@ -1082,6 +1080,12 @@ namespace CUDA_F32
             h.summarized = end; // 推进已建摘要的前缀长度
         }
 
+        // 单条序列的唯一标识（同一序列 28 层共享同一个 KVAttentionState 实例）
+        std::uint64_t sequence_key() const noexcept
+        {
+            return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(this));
+        }
+
         // ---------- 路径 B：Prefill 全量分页 Attention（无需拼接 dense_k / dense_v） ----------
 
         cudaError_t prefill(const KVPageTableView &view, const float *q, float *out, int n_tokens_q, int n_tokens_kv,
@@ -1092,13 +1096,23 @@ namespace CUDA_F32
             const int width = kv_heads * dim;
             const int pages = 1 + (n_tokens_kv - 1) / size;
 
+            auto notify_prefill_prefetch = [&] {
+                if (view.page_tokens && view.layers > 0)
+                    cache.run_prefetch(KVPrefetchContext{
+                        .sequence_key = sequence_key(),
+                        .current_layer = static_cast<std::size_t>(layer),
+                        .total_layers = view.layers,
+                        .is_prefill = true,
+                    }, width);
+            };
+
             // 单层总页数超过显存槽位上限时，退回临时连续缓冲兜底（算完立刻释放）
             if (size <= 0 || size_t(size) * width != cache.slot_elements || cache.slots.empty() ||
                 static_cast<size_t>(pages) > cache.slots.size())
             {
                 cudaError_t err = prefill_dense_fallback(view, q, out, n_tokens_q, n_tokens_kv, heads, kv_heads, dim, scale, params, stream);
-                if (err == cudaSuccess && view.page_tokens && view.layers > 0 && layer == static_cast<int>(view.layers) - 1)
-                    prefetch_layer(cache, 0, size, width);
+                if (err == cudaSuccess)
+                    notify_prefill_prefetch();
                 return err;
             }
 
@@ -1139,9 +1153,8 @@ namespace CUDA_F32
                                    n_tokens_q, n_tokens_kv, heads, kv_heads, dim, scale, size, params, stream);
             checked(cudaStreamSynchronize(stream));
 
-            // 4. Prefill 最后一层算完后，趁 final_norm / logits / 采样与下一轮第 0 层 QKV 计算空档，提前预取第 0 层热块
-            if (view.page_tokens && view.layers > 0 && layer == static_cast<int>(view.layers) - 1)
-                prefetch_layer(cache, 0, size, width);
+            // 4. 通知 KVPrefetchPolicy 本层 Prefill 结束（由策略决定是否在末层预热第 0 层）
+            notify_prefill_prefetch();
             return cudaSuccess;
         }
 
@@ -1164,10 +1177,10 @@ namespace CUDA_F32
 
         // 单 token 稀疏分页 Decode 全流程：
         //   1) ensure_summaries：确保摘要覆盖 [0, length)（正常已在写 K 时完成，直接跳过）
-        //   2) select_pages：逐头打分 + 选 Top-K 页，并同步 stream 确保新 KV 写入可见
+        //   2) select_pages：逐头打分 + 选 Top-K 页并统计多头投票数（内部同步 stream，确保前层算完且新 KV 可见）
         //   3) 按需加载需求页进 GPU 槽位并上传 2D 页表 [heads, pages]
-        //   4) 等待 copy_stream 搬运并执行稀疏分页 Attention（map_stride = pages）
-        //   5) prefetch_next_layer：记录本层完整页并触发下一层异步预取
+        //   4) 等待 copy_stream 搬运并异步发射稀疏分页 Attention（不再强行阻塞同步 stream！）
+        //   5) report_and_prefetch：向 KVPrefetchPolicy 上报观测，并继续锁住本层 pinned 集合异步预取下一层
         cudaError_t decode(const KVPageTableView &view, const float *q, float *out, int length, int heads, int kv_heads,
                            int dim, float scale, int layer, const AttnParams &params, cudaStream_t stream)
         {
@@ -1184,18 +1197,18 @@ namespace CUDA_F32
             h.first_id = view.ids.front();
             ensure_summaries(view, h, length, size, width, stream);
 
-            // 2. 逐 query head 打分并选出 Top-limit 页（内部会同步 stream，保证新写入 KV 对 copy_stream 可见）
+            // 2. 逐 query head 打分并选出 Top-limit 页（内部同步 stream：保证前层算完、新 KV 写稳且 ranks 可读）
             std::vector<int> table;
-            std::set<int> required;
-            select_pages(q, h, pages, heads, kv_heads, dim, std::min(pages, budget / size), table, required, stream);
+            std::map<int, std::uint16_t> required_votes;
+            select_pages(q, h, pages, heads, kv_heads, dim, std::min(pages, budget / size), table, required_votes, stream);
 
             // 3. 锁定本层全部需求页（禁止互相驱逐），按需加载并生成 (head, page) -> slot 映射表
             std::set<ObjectCache::Id> pinned;
-            for (int page : required)
+            for (const auto &[page, votes] : required_votes)
                 pinned.insert(view.ids[page]);
             if (pinned.size() > cache.slots.size())
                 throw cudaErrorMemoryAllocation;
-            for (int page : required)
+            for (const auto &[page, votes] : required_votes)
                 cache.load(view.ids[page], std::min(size, length - page * size), width, pinned, false);
             for (int i = 0; i < heads * pages; ++i)
                 if (table[i] >= 0)
@@ -1205,14 +1218,13 @@ namespace CUDA_F32
             scores_buffer.reserve(size_t(heads) * length);
             checked(cudaMemcpyAsync(map_buffer.ptr, table.data(), table.size() * sizeof(int), cudaMemcpyHostToDevice, stream));
 
-            // 4. 等待 copy_stream 搬运完成，在显存槽位池上执行稀疏分页 Attention（map_stride = pages）
+            // 4. 等待 copy_stream 搬运完成，异步发射稀疏分页 Attention（不阻塞等待 stream，与后续 O-proj/FFN 及下层预取流水重叠）
             wait_copy_stream(cache);
             launch_paged_attention(q, cache, scores_buffer.ptr, out, map_buffer.ptr, pages,
                                    1, length, heads, kv_heads, dim, scale, size, params, stream);
-            checked(cudaStreamSynchronize(stream));
 
-            // 5. 记录本层选中的完整历史页并触发下一层后台异步预取
-            prefetch_next_layer(cache, h, view, layer, length, size, width, required);
+            // 5. 上报本层完整页选块观测，并继续锁住本层 pinned 集合交由 KVPrefetchPolicy 异步预取下一层
+            report_and_prefetch(cache, view, layer, length, size, width, required_votes, pinned, stream);
             return cudaSuccess;
         }
 
@@ -1258,9 +1270,9 @@ namespace CUDA_F32
             h.summarized = length;
         }
 
-        // 子步骤 2：逐 query head 打分并挑出 Top-limit 页（强制必选尾页 pages-1），输出 2D 页表初值与整层需求页并集
+        // 子步骤 2：逐 query head 打分并挑出 Top-limit 页（强制必选尾页 pages-1），输出 2D 页表初值与整层需求页及多头投票数
         void select_pages(const float *q, const History &h, int pages, int heads, int kv_heads, int dim, int limit,
-                          std::vector<int> &table, std::set<int> &required, cudaStream_t stream)
+                          std::vector<int> &table, std::map<int, std::uint16_t> &required_votes, cudaStream_t stream)
         {
             std::vector<float> ranks(heads * pages);
             if (pages > limit)
@@ -1270,10 +1282,10 @@ namespace CUDA_F32
                 checked(cudaGetLastError());
                 checked(cudaMemcpyAsync(ranks.data(), ranks_buffer.ptr, ranks.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
             }
-            checked(cudaStreamSynchronize(stream)); // 始终同步 stream：既等 ranks 就绪，也确保 compute_cpy_quest 写入完成
+            checked(cudaStreamSynchronize(stream)); // 始终同步 stream：既等前层读完与 ranks 就绪，也确保 compute_cpy_quest 写入完成
 
             table.assign(heads * pages, -1);
-            required.clear();
+            required_votes.clear();
             for (int head = 0; head < heads; ++head)
             {
                 std::vector<int> order(pages);
@@ -1289,37 +1301,42 @@ namespace CUDA_F32
                 for (int i = 0; i < limit; ++i)
                 {
                     table[head * pages + order[i]] = 0;
-                    required.insert(order[i]);
+                    ++required_votes[order[i]];
                 }
             }
         }
 
-        // 子步骤 3：记录本层选中的完整历史页（不含未写满尾页），并触发下一层后台异步预取
-        void prefetch_next_layer(ObjectCache &cache, History &h, const KVPageTableView &view,
-                                 int layer, int length, int size, int width, const std::set<int> &required)
+        // 子步骤 3：将本层选中的完整历史页（含多头投票数）上报给 KVPrefetchPolicy，
+        // 并携带当前层仍在读的 pinned 槽位集合触发异步预取（槽位够装两层时零阻塞同步，只踢 L-1/L-2 等旧层）
+        void report_and_prefetch(ObjectCache &cache, const KVPageTableView &view, int layer, int length, int size, int width,
+                                 const std::map<int, std::uint16_t> &required_votes,
+                                 const std::set<ObjectCache::Id> &active_pinned, cudaStream_t stream) const
         {
-            h.previous.clear();
-            for (int page : required)
-                if (page < length / size)
-                    h.previous.push_back(view.ids[page]);
-
-            prefetch_layer(cache, (layer + 1) % view.layers, size, width);
-        }
-
-        // 将目标层上次记录的完整历史页交给 KVPrefetchPolicy 后台异步预取（供 Prefill 末层预热第 0 层与 Decode 层间预取共用）
-        void prefetch_layer(ObjectCache &cache, int target_layer, int size, int width) const
-        {
-            if (!cache.prefetch || size <= 0)
-                return;
-            auto it = history.find(target_layer);
-            if (it == history.end() || it->second.previous.empty())
+            if (!cache.prefetch)
                 return;
 
-            std::vector<KVPrefetchRequest> upcoming;
-            upcoming.reserve(it->second.previous.size());
-            for (auto id : it->second.previous)
-                upcoming.push_back(KVPrefetchRequest{id, static_cast<std::size_t>(size)});
-            cache.run_prefetch(KVPrefetchContext{kInvalidStorageId, upcoming}, width);
+            std::vector<KVBlockSelection> full_blocks;
+            full_blocks.reserve(required_votes.size());
+            const int full_page_count = length / size;
+            for (const auto &[page, votes] : required_votes)
+                if (page < full_page_count)
+                    full_blocks.push_back(KVBlockSelection{view.ids[page], votes});
+
+            const std::uint64_t seq_key = sequence_key();
+            cache.observe_access(KVAccessObservation{
+                .sequence_key = seq_key,
+                .layer = static_cast<std::size_t>(layer),
+                .total_layers = view.layers,
+                .page_tokens = static_cast<std::size_t>(size),
+                .is_prefill = false,
+                .full_blocks = full_blocks,
+            });
+            cache.run_prefetch(KVPrefetchContext{
+                .sequence_key = seq_key,
+                .current_layer = static_cast<std::size_t>(layer),
+                .total_layers = view.layers,
+                .is_prefill = false,
+            }, width, &active_pinned, stream);
         }
     };
 

@@ -195,7 +195,7 @@ int main(int argc, char** argv){
 #ifdef INFERLLM_CUDA_BLOCK_KV
         // 分块模式：通过 KVEvictionPolicy + KVPrefetchPolicy 统一注入策略
         std::unique_ptr<KVPrefetchPolicy> prefetch_policy = kv_mode == "--kv=prefetch"
-                ? std::unique_ptr<KVPrefetchPolicy>(std::make_unique<NextAccessKVPrefetchPolicy>())
+                ? std::unique_ptr<KVPrefetchPolicy>(std::make_unique<HistoryWindowKVPrefetchPolicy>())
                 : std::unique_ptr<KVPrefetchPolicy>(std::make_unique<NoKVPrefetchPolicy>());
         
         strategy = std::make_unique<BlockKVStrategy>(std::make_unique<CudaCacheKVStorage>(

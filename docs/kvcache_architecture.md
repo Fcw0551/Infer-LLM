@@ -106,14 +106,12 @@ sequenceDiagram
         Note over CopyS: 槽位满 -> select_eviction_slot -> 唯一副本 writeback_slot (D2H+sync)
         CopyS-->>App: 同步点 2: wait_copy_stream (cudaStreamSynchronize(copy_stream), 计入 copy_wait_seconds)
 
-        MainS->>MainS: decode 第 4 步: launch_paged_attention (score_quest + softmax_quest 直接读 GPU 槽位数组)
-        MainS-->>App: 同步点 3: cudaStreamSynchronize(stream) (等本层算完, 防止后续预取覆盖槽位)
-
-        App->>CopyS: decode 第 5 步: prefetch_next_layer(L+1) -> run_prefetch 异步提交第 L+1 层预取 H2D (不等待!)
-        par 双流并行重叠窗口
-            MainS->>MainS: 第 L 层 O-proj / FFN + 第 L+1 层 QKV-proj / RoPE
+        MainS->>MainS: decode 第 4 步: launch_paged_attention (异步发射 score_quest + softmax_quest, 不阻塞同步 stream!)
+        App->>CopyS: decode 第 5 步: report_and_prefetch -> observe + run_prefetch(active_pinned=第 L 层) 异步提交第 L+1 层预取
+        par 双流并行重叠窗口 (含第 L 层 Attention!)
+            MainS->>MainS: 第 L 层 Attention / O-proj / FFN + 第 L+1 层 QKV-proj / RoPE
         and
-            CopyS->>CopyS: 后台 PCIe DMA 搬运第 L+1 层历史块进 GPU 槽位
+            CopyS->>CopyS: 后台 PCIe DMA 搬运第 L+1 层历史块 (驱逐时自动避开第 L 层 active_pinned)
         end
     end
 
@@ -122,7 +120,7 @@ sequenceDiagram
 ```
 
 > **Prefill（`n_tokens_q > 1`）说明**：
-> 在 [compute_flash_attn_quest](../src/kernels/cuda/kernel_f32.cu#L1327-L1395) 中，当 `n_tokens_q > 1` 时走 [KVAttentionState::prefill](../src/kernels/cuda/kernel_f32.cu#L1067-L1117)：在 `compute_cpy_quest` 写 K 时已通过 `summarize_on_write` 原地建好 Quest 摘要，Prefill 阶段直接通过 `cache.load()` 就位缺页、构造 1D 槽位页表（`map_stride = 0`）并调用 `launch_paged_attention()` 在 `ObjectCache` 槽位池上做全量分页 Attention（零 `dense_k / dense_v` 拼接）；仅当单层总页数超过 `cache.slots.size()` 时自动退回作用域临时缓冲 `prefill_dense_fallback()`。
+> 在 [compute_flash_attn_quest](../src/kernels/cuda/kernel_f32.cu#L1364-L1434) 中，当 `n_tokens_q > 1` 时走 [KVAttentionState::prefill](../src/kernels/cuda/kernel_f32.cu#L1090-L1157)：在 `compute_cpy_quest` 写 K 时已通过 `summarize_on_write` 原地建好 Quest 摘要，Prefill 阶段直接通过 `cache.load()` 就位缺页、构造 1D 槽位页表（`map_stride = 0`）并调用 `launch_paged_attention()` 在 `ObjectCache` 槽位池上做全量分页 Attention（零 `dense_k / dense_v` 拼接；单层超槽位上限时退回作用域临时缓冲 `prefill_dense_fallback()`），算完后通知 `KVPrefetchPolicy`（由策略决定在末层预热第 0 层热块）。
 
 ---
 
@@ -188,9 +186,9 @@ flowchart LR
     end
 
     subgraph Prefetch["层间异步预取: CPU/Disk -> GPU 槽位"]
-        PR1["decode 第 5 步: prefetch_next_layer(L+1) 拿出上步第 L+1 层选中的完整页"]
-        PR2["KVPrefetchPolicy::plan 生成 upcoming 列表"]
-        PR3["批内全部目标互加 pinned 锁 (防同一批后一个挤掉前一个)"]
+        PR1["decode 第 5 步: report_and_prefetch 上报选块与多头投票给 KVPrefetchPolicy::observe"]
+        PR2["KVPrefetchPolicy::plan 按滑动窗口权重与多头投票排序输出目标层预取清单"]
+        PR3["run_prefetch 合并锁定 预取目标 ∪ 当前层 active_pinned (免同步 stream, 只踢已算完旧层)"]
         PR4["load(speculative=true): 保持 touched=0 (猜错最先淘汰)"]
         PR5["Exclusive 保护: 投机预取绝不删 CPU 源副本 (等真实命中才删)"]
         PR1 --> PR2 --> PR3 --> PR4 --> PR5
@@ -208,9 +206,9 @@ flowchart LR
 
 | 位置 | 同步哪条流 | 为什么必须同步（不省的理由） |
 |---|---|---|
-| [`select_pages()` / `prefill()` 加载前](../src/kernels/cuda/kernel_f32.cu#L1244) | `stream` | 保证 `compute_cpy_quest` 写入与写时 `summarize` 完成，且 `rank_pages` 拷回 CPU 的 `ranks` 分数可读，随后才能排序与让 `copy_stream` 读取主机后备 |
+| [`select_pages()` / `prefill()` 加载前](../src/kernels/cuda/kernel_f32.cu#L1285) | `stream` | 保证前一层 Attention 读完、`compute_cpy_quest` 写入与写时 `summarize` 完成，且 `rank_pages` 拷回 CPU 的 `ranks` 分数可读，随后才能排序与让 `copy_stream` 安全驱逐/加载 |
 | [`wait_copy_stream()`](../src/kernels/cuda/kernel_f32.cu#L733) | `copy_stream` | 跨流屏障：等 `load()`（含上一步预取 + 本步补缺）在 `copy_stream` 上提交的 H2D 全部到位，`stream` 上的 `score_quest / softmax_quest` 才能读显存槽位（耗时计入 `copy_wait_seconds`） |
-| [`decode()` / `prefill()` 执行后](../src/kernels/cuda/kernel_f32.cu#L1183) | `stream` | 跨流屏障：等本层 `score_quest / softmax_quest` 读完 GPU 槽位后，才能发起下一层 `prefetch_next_layer` 或释放 Prefill 临时 `temp_scores` |
+| [`prefill()` 执行后](../src/kernels/cuda/kernel_f32.cu#L1153) 与 [`run_prefetch()` 极小池兜底](../src/kvcache/KVStorages/kvObjectCache.cpp#L384) | `stream` | Prefill 释放临时 `temp_scores` 前等待完成；Decode 正常路径已去掉此处同步（靠合并锁定 `active_pinned` 保护本层槽位），仅当极小池装不下两层并集时兜底同步 |
 | [`writeback_slot()` D2H 后](../src/kvcache/KVStorages/kvObjectCache.cpp#L232) | `copy_stream` | 等旧槽位数据完整拷回 CPU 锁页内存，防止紧接着覆盖该 GPU 槽位或 `persist` 读到半截数据 |
 | [`load()` Exclusive 删 CPU 前](../src/kvcache/KVStorages/kvObjectCache.cpp#L323) | `copy_stream` | 等 H2D 拷贝读完 CPU 锁页内存后，才能安全 `free_host_buf(source.k)`（防 DMA Use-After-Free） |
 | [`persist_impl()` / `evict()` / `unregister()`](../src/kvcache/KVStorages/cudaCacheKVStorage.cpp#L263) | `copy_stream` | 防止后台异步预取正在通过 DMA 读取这块 CPU 锁页内存时，主机侧提前释放或替换它的后备内存 |
