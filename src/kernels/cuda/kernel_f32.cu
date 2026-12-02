@@ -713,7 +713,7 @@ namespace CUDA_F32
                 if (capacity >= count)
                     return;
                 T *next = nullptr;
-                checked(cudaMalloc(&next, count * sizeof(T)));
+                checked(cudaMalloc(&next, count * sizeof(T))); // 是在显存上开辟的一个小空间来存储
                 cudaFree(ptr);
                 ptr = next;
                 capacity = count;
