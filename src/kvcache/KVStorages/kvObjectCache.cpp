@@ -51,44 +51,31 @@ namespace CUDA_F32
             throw cudaErrorMemoryAllocation;
         // 创建独立异步复制流，不会与默认流同步
         checked(cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking));
-        // 一次性申请 GPU 连续槽位大数组（keys_ptr + values_ptr）
-        const size_t total_bytes = count * elements * sizeof(float);
+        // 一次性申请单块 GPU 连续槽位大数组（每槽内部 [K | V] 紧挨，满页可单次 512 KiB H2D/D2H 搬运）
+        const size_t total_bytes = count * 2 * elements * sizeof(float);
         if (allocator.alloc){
-            // TODO     Key 和 value 分开申请了
-            keys_ptr = static_cast<float *>(allocator.alloc(allocator.ctx, total_bytes));
-            values_ptr = keys_ptr ? static_cast<float *>(allocator.alloc(allocator.ctx, total_bytes)) : nullptr;
-            if (!keys_ptr || !values_ptr){
+            kv_ptr = static_cast<float *>(allocator.alloc(allocator.ctx, total_bytes));
+            if (!kv_ptr){
                 release_kv_buffers();
                 throw cudaErrorMemoryAllocation;
             }
         }
         else{
             // TODO，是否有多设备的隐患呢？没有指定device id
-            checked(cudaMalloc(reinterpret_cast<void **>(&keys_ptr), total_bytes));
-            if (auto st = cudaMalloc(reinterpret_cast<void **>(&values_ptr), total_bytes); st != cudaSuccess){
-                release_kv_buffers();
-                throw st;
-            }
+            checked(cudaMalloc(reinterpret_cast<void **>(&kv_ptr), total_bytes));
         }
         slots.assign(count, {});    // 初始化槽位
-        slot_elements = elements;   // 初始化一个槽的元素个数
+        slot_elements = elements;   // 初始化一个槽的单份 K（或 V）元素个数
     }
 
     // 释放 GPU 连续槽位大数组（走注入的 CUDABackend::free(KVCACHE)）
     void ObjectCache::release_kv_buffers() noexcept{
-        if (keys_ptr){
+        if (kv_ptr){
             if (allocator.free)
-                allocator.free(allocator.ctx, keys_ptr);
+                allocator.free(allocator.ctx, kv_ptr);
             else
-                cudaFree(keys_ptr);
-            keys_ptr = nullptr;
-        }
-        if (values_ptr){
-            if (allocator.free)
-                allocator.free(allocator.ctx, values_ptr);
-            else
-                cudaFree(values_ptr);
-            values_ptr = nullptr;
+                cudaFree(kv_ptr);
+            kv_ptr = nullptr;
         }
     }
 
@@ -141,8 +128,8 @@ namespace CUDA_F32
             objects.emplace(id, Backing{nullptr, nullptr, false, now, adm, layer});
             slots[index] = Slot{.id = id, .layer = layer, .valid = 0, .valid_k = 0, .valid_v = 0, .touched = now, .admitted = adm, .exclusive_owner = true}; // 首次所以为true
             resident.emplace(id, index);
-            *out_k = keys_ptr + size_t(index) * slot_elements;
-            *out_v = values_ptr + size_t(index) * slot_elements;
+            *out_k = slot_keys(index);
+            *out_v = slot_values(index);
             return true;
         }
         catch (...){
@@ -229,12 +216,9 @@ namespace CUDA_F32
         auto *k = static_cast<float *>(buf);
         auto *v = k + slot_elements;
 
-        // 仅当槽位内已有写入数据时才做 D2H 拷贝；空槽位直接挂好 CPU 缓冲区即可
+        // 仅当槽位内已有写入数据时才做 D2H 拷贝；单槽 [K | V] 连续排布，一次整槽写回
         if (slot.valid_k > 0 || slot.valid_v > 0 || slot.valid > 0){
-            // 计算槽位的起始位置
-            const size_t src = size_t(index) * slot_elements;
-            checked(cudaMemcpyAsync(k, keys_ptr + src, half_bytes, cudaMemcpyDeviceToHost, copy_stream));
-            checked(cudaMemcpyAsync(v, values_ptr + src, half_bytes, cudaMemcpyDeviceToHost, copy_stream));
+            checked(cudaMemcpyAsync(k, slot_keys(index), 2 * half_bytes, cudaMemcpyDeviceToHost, copy_stream));
             checked(cudaStreamSynchronize(copy_stream));
         }
         set_backing(source, Backing{k, v, false, slot.touched, ++admit_clock, source.layer});
@@ -310,12 +294,24 @@ namespace CUDA_F32
         // 仅增量拷贝 [slot.valid, tokens) 到 GPU 槽位（GPU-only 且已写入时 source.k==nullptr，跳过）
         if (tokens > slot.valid && source.k != nullptr)
         {
-            size_t offset = size_t(slot.valid) * width;             // 计算gpu已经有的
-            size_t dest = size_t(index) * slot_elements + offset;   // 计算起始位置
-            size_t bytes = size_t(tokens - slot.valid) * width * sizeof(float); // 计算要传输多少字节
-            checked(cudaMemcpyAsync(keys_ptr + dest, source.k + offset, bytes, cudaMemcpyHostToDevice, copy_stream));
-            checked(cudaMemcpyAsync(values_ptr + dest, source.v + offset, bytes, cudaMemcpyHostToDevice, copy_stream));
-            (speculative ? stats.prefetch_bytes : stats.demand_bytes) += 2 * bytes;
+            const bool full_contiguous = (slot.valid == 0 &&
+                                          size_t(tokens) * size_t(width) == slot_elements &&
+                                          source.v == source.k + slot_elements);
+            if (full_contiguous)
+            {
+                // 满页且主/设备侧 [K | V] 均连续：合并为单次 512 KiB H2D 拷贝，减半提交开销
+                const size_t total_bytes = 2 * slot_elements * sizeof(float);
+                checked(cudaMemcpyAsync(slot_keys(index), source.k, total_bytes, cudaMemcpyHostToDevice, copy_stream));
+                (speculative ? stats.prefetch_bytes : stats.demand_bytes) += total_bytes;
+            }
+            else
+            {
+                const size_t offset = size_t(slot.valid) * width;             // 计算gpu已经有的
+                const size_t bytes = size_t(tokens - slot.valid) * width * sizeof(float); // 计算要传输多少字节
+                checked(cudaMemcpyAsync(slot_keys(index) + offset, source.k + offset, bytes, cudaMemcpyHostToDevice, copy_stream));
+                checked(cudaMemcpyAsync(slot_values(index) + offset, source.v + offset, bytes, cudaMemcpyHostToDevice, copy_stream));
+                (speculative ? stats.prefetch_bytes : stats.demand_bytes) += 2 * bytes;
+            }
             slot.valid = slot.valid_k = slot.valid_v = tokens;
         }
         // Exclusive 协调规则：投机预取不删源副本；仅当完整对象被真实访问命中后才释放 CPU 副本

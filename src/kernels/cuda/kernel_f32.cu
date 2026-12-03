@@ -760,7 +760,7 @@ namespace CUDA_F32
                     if (slot_it == cache.resident.end())        
                         throw cudaErrorInvalidValue;
                     auto &slot = cache.slots[slot_it->second]; // 找到槽位
-                    float *gpu_slot = (values ? cache.values_ptr : cache.keys_ptr) + size_t(slot_it->second) * cache.slot_elements + size_t(offset) * stride;
+                    float *gpu_slot = (values ? cache.slot_values(slot_it->second) : cache.slot_keys(slot_it->second)) + size_t(offset) * stride;
                     // 是否要写回页内缓存池
                     if (write_to_cache)
                     {
@@ -881,7 +881,8 @@ namespace CUDA_F32
                     scores[row] = -CUDART_INF_F;
                 return;
             }
-            const int64_t phys_token = int64_t(slot) * page_size + s_x % page_size;
+            // 单槽内部 [K | V] 连续排布，第 slot 槽的 K 位于 slot * 2 * page_size 起
+            const int64_t phys_token = int64_t(slot) * 2 * page_size + s_x % page_size;
 
             const float *q_start = q_base + s_y * head_dim * n_heads + s_h * head_dim;
             const float *k_start = k_base + phys_token * head_dim * n_heads_kv + kv_head * head_dim;
@@ -968,7 +969,8 @@ namespace CUDA_F32
                         continue;
                     const int64_t k_begin = int64_t(p) * page_size;
                     const int64_t k_end = min(n_tokens_kv, k_begin + page_size);
-                    const int64_t slot_token_base = int64_t(slot) * page_size;
+                    // 单槽内部 [K | V] 连续排布，第 slot 槽的 V 位于 (slot * 2 + 1) * page_size 起
+                    const int64_t slot_token_base = (int64_t(slot) * 2 + 1) * page_size;
                     for (int64_t k = k_begin; k < k_end; ++k)
                     {
                         const int64_t token = slot_token_base + (k - k_begin);
@@ -991,12 +993,12 @@ namespace CUDA_F32
             if (score_grid > std::numeric_limits<int>::max() || softmax_grid > std::numeric_limits<int>::max())
                 throw cudaErrorInvalidConfiguration;
             score_quest<32><<<static_cast<unsigned>(score_grid), 32, 0, stream>>>(
-                q, cache.keys_ptr, scores, n_tokens_q, n_tokens_kv, heads, kv_heads, dim,
+                q, cache.kv_ptr, scores, n_tokens_q, n_tokens_kv, heads, kv_heads, dim,
                 heads / kv_heads, params.n_ctx, scale, params.sliding_window, params.attention_sink_tokens,
                 slot_map, map_stride, page_size);
             checked(cudaGetLastError());
             softmax_quest<32><<<static_cast<unsigned>(softmax_grid), 32, 0, stream>>>(
-                scores, out, cache.values_ptr, heads, kv_heads, dim, n_tokens_q, n_tokens_kv,
+                scores, out, cache.kv_ptr, heads, kv_heads, dim, n_tokens_q, n_tokens_kv,
                 heads / kv_heads, slot_map, map_stride, page_size);
             checked(cudaGetLastError());
         }
@@ -1255,7 +1257,7 @@ namespace CUDA_F32
                     // 带主机后备的对象由 copy_stream 填充，读前需同步 copy_stream；纯 GPU 对象就在 stream 上写入，免同步
                     if (cache.objects.at(id).k != nullptr)
                         wait_copy_stream(cache);
-                    k_src = cache.keys_ptr + size_t(slot_it->second) * cache.slot_elements + size_t(offset) * width;
+                    k_src = cache.slot_keys(slot_it->second) + size_t(offset) * width;
                 }
                 else
                 {

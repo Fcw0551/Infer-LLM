@@ -62,7 +62,7 @@ namespace CUDA_F32
     };
 
     // 各层共享的物理对象缓存：按 StorageId 寻址，不感知 token 坐标或逻辑页号
-    // 内部核心 = 2 块连续大显存（keys_ptr / values_ptr）+ 3 张表（objects / slots / resident）
+    // 内部核心 = 1 块连续大显存 kv_ptr（每槽内部 [K | V] 紧挨排布）+ 3 张表（objects / slots / resident）
     struct ObjectCache
     {
         using Id = std::uint64_t;
@@ -89,14 +89,15 @@ namespace CUDA_F32
         std::map<Id, Backing> objects{};                      // 表 1：StorageId -> CPU/磁盘后备地址
         std::map<Id, int> resident{};                         // 表 2：StorageId -> 当前驻留的 GPU 槽位下标（反查表）
         std::vector<Slot> slots{};                            // 表 3：GPU 槽位数组 [0 .. slot_count-1]
-        float *keys_ptr = nullptr;                            // 连续 GPU 显存，存放全部槽位的 K
-        float *values_ptr = nullptr;                          // 连续 GPU 显存，存放全部槽位的 V
+        float *kv_ptr = nullptr;                              // 连续 GPU 显存，按槽交错存放 [Slot0: K|V, Slot1: K|V, ...]
         cudaStream_t copy_stream = nullptr;                   // 独立异步复制流（用于 H2D/D2H 与主计算流并发重叠）
         KVTransferStats stats{};                              // 累计按需/预取 H2D 字节数与复制流等待时间
         unsigned long long clock = 0;                         // 真实访问逻辑时钟（供 last_access_order）
         unsigned long long admit_clock = 0;                   // 入池逻辑时钟（供 admission_order）
 
         size_t slot_bytes() const noexcept { return 2 * sizeof(float) * slot_elements; }
+        float *slot_keys(int index) const noexcept { return kv_ptr + size_t(index) * 2 * slot_elements; }
+        float *slot_values(int index) const noexcept { return kv_ptr + (size_t(index) * 2 + 1) * slot_elements; }
         void set_backing(Backing &dst, Backing next) noexcept;
 
         // 1. 建池与销毁
