@@ -18,22 +18,22 @@ flowchart TD
     end
 
     subgraph Strategy["逻辑分页层 (唯一感知 block / page)"]
-        BlockStrat["BlockKVStrategy (页表: Seq -> Layer -> StorageId列表)"]
-        AttnState["KVAttentionState (Quest 摘要 low/high + 算子缓冲)"]
-        PageView["KVPageTableView (单层借用视图)"]
+        BlockStrat["BlockKVStrategy (页表: Seq -> Layer -> ids[page * kv_heads + h])"]
+        AttnState["KVAttentionState (Quest 摘要 low/high + Scatter/算子缓冲)"]
+        PageView["KVPageTableView (单层借用视图, 含 kv_heads 竖切维)"]
     end
 
     subgraph Storage["存储与策略层 (零 block 概念, 只管 StorageId)"]
-        CudaStore["CudaCacheKVStorage (L1/L2/L3 协调, seal / persist / evict / prefetch)"]
-        EvictPol["KVEvictionPolicy (LRU / Layer-Dist 循环层距, L1 与 L2 共用)"]
+        CudaStore["CudaCacheKVStorage (L1/L2/L3 协调, 默认 split_kv_heads=true 64 KiB)"]
+        EvictPol["KVEvictionPolicy (默认 Layer-Dist 循环层距 / LRU, L1 与 L2 共用)"]
         PrefPol["KVPrefetchPolicy (HistoryWindow / NextAccess / NoPrefetch)"]
         DiskPool["DiskPool (匿名临时文件 mmap 槽位池)"]
     end
 
     subgraph Runtime["物理对象池与 F32 CUDA 算子"]
-        ObjCache["ObjectCache (单块连续 kv_ptr [Slot: K|V] + objects / slots / resident + copy_stream)"]
+        ObjCache["ObjectCache (单块连续 kv_ptr [Slot: K|V] + O(1) 28层分桶驱逐 + copy_stream)"]
         DenseOp["kernel_f32.cu 全量算子 (compute_cpy / compute_flash_attn)"]
-        QuestOp["kernel_f32.cu Quest 算子 (compute_cpy_quest / compute_flash_attn_quest)"]
+        QuestOp["kernel_f32.cu Quest 算子 (scatter_kv_heads + score/softmax_quest)"]
     end
 
     subgraph Hardware["三层硬件介质 (全由 Backend / DiskPool 分配)"]

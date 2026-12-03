@@ -21,12 +21,13 @@ struct CudaCacheKVStorageConfig {
     std::string disk_directory;                                             // 非空时作为 L3 磁盘卸载目录（CPU 预算超限或显式 persist 时回写）
     KVFristAllocPlacement first_alloc = KVFristAllocPlacement::LayerBackend;// 首次 alloc 默认分配位置（LayerBackend 优先直接占 GPU 槽位）
     KVInclusionMode inclusion_mode = KVInclusionMode::Hybrid;               // 三级缓存包含策略
+    bool split_kv_heads = true;                                             // true=按 kv_head 竖切（默认，单槽 64 KiB 仅 1 个 KV head）；false=整层打包（单槽 512 KiB）
 };
 
 class CudaCacheKVStorage final : public KVStorage {
 public:
     explicit CudaCacheKVStorage(CudaCacheKVStorageConfig config = {},
-        std::unique_ptr<KVEvictionPolicy> eviction = std::make_unique<LRUKVEvictionPolicy>(),
+        std::unique_ptr<KVEvictionPolicy> eviction = std::make_unique<LayerDistKVEvictionPolicy>(),
         std::unique_ptr<KVPrefetchPolicy> prefetch = std::make_unique<NoKVPrefetchPolicy>());
 
     CudaCacheKVStorage(const CudaCacheKVStorage&) = delete;
@@ -53,6 +54,7 @@ public:
 
     // 提供共享的物理对象缓存与累计搬运统计
     CUDA_F32::ObjectCache *object_cache() const noexcept override;
+    std::size_t objects_per_page(std::size_t layer) const noexcept override;
     KVTransferStats stats() const noexcept;
 
 private:

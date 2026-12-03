@@ -47,8 +47,9 @@ double seconds(Clock::time_point a, Clock::time_point b) {
 
 struct Options {
     std::string model = BENCH_DEFAULT_MODEL;
-    std::string mode = "all", csv, profile, backend = "cuda:0", kv_mode = "resident", kv_eviction = "lru", disk_directory;
+    std::string mode = "all", csv, profile, backend = "cuda:0", kv_mode = "resident", kv_eviction = "layer-dist", disk_directory;
     size_t prompt = 16, generated = 8, repeats = 3, warmup = 1, threads = 0;
+    bool kv_split_heads = true;
     bool help = false;
 };
 
@@ -67,6 +68,8 @@ Options parse(int argc, char** argv) {
     for (int i=1; i<argc; ++i) {
         const std::string_view key(argv[i]);
         if (key == "--help" || key == "-h") { o.help = true; return o; }
+        if (key == "--kv-split-heads") { o.kv_split_heads = true; continue; }
+        if (key == "--no-kv-split-heads") { o.kv_split_heads = false; continue; }
         if (i+1 == argc) throw std::runtime_error("参数缺少值："+std::string(key));
         const std::string_view value(argv[++i]);
         if (key == "--model" || key == "-m") o.model = value;
@@ -114,7 +117,9 @@ void help() {
               << "  -m, --model PATH          模型 GGUF，默认仓库内 Qwen3-0.6B-F32\n"
               << "  --mode pp|pg|all          输入处理 / 连续生成 / 两者，默认 all\n"
               << "  --kv-mode MODE           resident (default), demand, prefetch\n"
-              << "  --kv-eviction POLICY     lru (default), layer-dist\n"
+              << "  --kv-eviction POLICY     layer-dist (default), lru\n"
+              << "  --kv-split-heads         split each 64-token page per KV head (default, 64 KiB slots)\n"
+              << "  --no-kv-split-heads      pack all KV heads per page (512 KiB slots)\n"
               << "  --kv-disk-dir DIR        write committed full blocks to a temporary file in DIR\n"
               << "  --profile NAME           p32=32/128, p64=64/128, p128=128/128, p256=256/128\n"
               << "  -p, --prompt-tokens N     合成输入 token 数，默认 16\n"
@@ -466,6 +471,10 @@ int benchmark(Options o) {
         if (ev != "lru" && ev != "layer-dist") throw std::runtime_error("invalid KV_EVICTION");
         o.kv_eviction = ev;
     }
+    if (const char* env_split = std::getenv("KV_SPLIT_HEADS")) {
+        std::string sp(env_split);
+        o.kv_split_heads = (sp == "1" || sp == "true" || sp == "on");
+    }
 #endif
     CudaCacheKVStorage* blocks = nullptr;
     if (o.kv_mode != "resident") {
@@ -478,7 +487,7 @@ int benchmark(Options o) {
                 ? std::unique_ptr<KVPrefetchPolicy>(std::make_unique<HistoryWindowKVPrefetchPolicy>())
                 : std::unique_ptr<KVPrefetchPolicy>(std::make_unique<NoKVPrefetchPolicy>());
         auto owner = std::make_unique<CudaCacheKVStorage>(
-            CudaCacheKVStorageConfig{.host_backend=backend.get(), .disk_directory=o.disk_directory},
+            CudaCacheKVStorageConfig{.host_backend=backend.get(), .disk_directory=o.disk_directory, .split_kv_heads=o.kv_split_heads},
             std::move(eviction_policy),
             std::move(prefetch_policy));
         blocks = owner.get();

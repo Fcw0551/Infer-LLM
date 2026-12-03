@@ -25,13 +25,16 @@ std::expected<void, std::error_code> BlockKVStrategy::create_sequence(SequenceId
     return {};
 }
 
-void BlockKVStrategy::truncate(Table &table, size_t keep) noexcept{
-    for (auto &layer : table)
-        while (layer.size() > keep)
+void BlockKVStrategy::truncate(Table &table, size_t keep_pages) noexcept{
+    for (size_t layer = 0; layer < table.size(); ++layer) {
+        const size_t keep_objs = keep_pages * _storage->objects_per_page(layer);
+        auto &ids = table[layer];
+        while (ids.size() > keep_objs)
         {
-            _storage->free(layer.back());
-            layer.pop_back();
+            _storage->free(ids.back());
+            ids.pop_back();
         }
+    }
 }
 // 为本轮新增的位置预留空间，跨页时向底层申请缺少的页
 std::expected<void, std::error_code> BlockKVStrategy::reserve_append(SequenceId id, TokenRange range){
@@ -47,12 +50,14 @@ std::expected<void, std::error_code> BlockKVStrategy::reserve_append(SequenceId 
     
     // 向上取整计算一下需要多少页（本轮新增的 token 区间 [begin, end)）
     const size_t previous = pages(range.begin);
-    const size_t needed = pages(range.end());
+    const size_t needed_pages = pages(range.end());
     try
     {
-        // 分配底层空间
+        // 分配底层空间（整层模式每页 1 对象；竖切模式每页 objects_per_page(layer) 个对象）
         for (size_t layer = 0; layer < table.size(); ++layer)
         {
+            const size_t sub = _storage->objects_per_page(layer);
+            const size_t needed = needed_pages * sub;
             std::vector<StorageId> &ids = table[layer];
             ids.reserve(needed);
             while (ids.size() < needed)
@@ -81,12 +86,16 @@ std::expected<void, std::error_code> BlockKVStrategy::commit_append(SequenceId i
     auto it = _sequences.find(id);
     if (it == _sequences.end())
         return invalid();
-    for (const auto &layer : it->second)
-        for (size_t p = range.begin / _cfg.block_tokens; p < range.end() / _cfg.block_tokens; ++p){
-            auto r = _storage->seal(layer.at(p));
-            if (!r)
-                return r;
-        }
+    for (size_t l = 0; l < it->second.size(); ++l) {
+        const auto &layer = it->second[l];
+        const size_t sub = _storage->objects_per_page(l);
+        for (size_t p = range.begin / _cfg.block_tokens; p < range.end() / _cfg.block_tokens; ++p)
+            for (size_t h = 0; h < sub; ++h) {
+                auto r = _storage->seal(layer.at(p * sub + h));
+                if (!r)
+                    return r;
+            }
+    }
     return {};
 }
 
@@ -125,16 +134,18 @@ std::expected<KVMapping, std::error_code> BlockKVStrategy::lookup(SequenceId id,
     if (it == _sequences.end() || layer >= it->second.size())
         return invalid();
     const auto &ids = it->second[layer];
+    const size_t sub = _storage->objects_per_page(layer);
     KVMapping mapping;
     mapping.page_tokens = _cfg.block_tokens;
     for (size_t pos = range.begin; pos < range.end();)
     {
         size_t page = pos / _cfg.block_tokens;      // 某一页
         size_t offset = pos % _cfg.block_tokens;    // 相对于页头的偏移位置
-        if (page >= ids.size())
+        if ((page + 1) * sub > ids.size())
             return invalid();
         size_t n = std::min(range.end() - pos, _cfg.block_tokens - offset);
-        mapping.k.push_back({ids[page], offset, n});
+        // 竖切模式下以每页第 0 个 kv_head 对象作为该页代表写入 KVRangeAccess，其余子对象在 attach_layer_view 中统一补齐保护
+        mapping.k.push_back({ids[page * sub], offset, n});
         pos += n;
     }
     mapping.v = mapping.k;
@@ -142,7 +153,7 @@ std::expected<KVMapping, std::error_code> BlockKVStrategy::lookup(SequenceId id,
 }
 
 // 当底层 Storage 提供共享对象缓存时，组装本层分页视图供算子按 StorageId 加载
-std::expected<void, std::error_code> BlockKVStrategy::attach_layer_view(SequenceId id, std::size_t, const KVMapping& read_mapping,
+std::expected<void, std::error_code> BlockKVStrategy::attach_layer_view(SequenceId id, std::size_t layer, const KVMapping& read_mapping,
     std::span<const StorageId> storage_ids, KVLayerAccess& access){
     auto* cache = _storage->object_cache();
     if (!cache)
@@ -157,13 +168,35 @@ std::expected<void, std::error_code> BlockKVStrategy::attach_layer_view(Sequence
             storage_ids[i] != read_mapping.v[i].storage_id)
             return invalid();
     }
-    access.pages = std::make_unique<KVPageTableView>(KVPageTableView{
-        storage_ids,
-        read_mapping.page_tokens,
-        _cfg.max_tokens_per_sequence,
-        _cfg.tokens_per_head,
-        _cfg.layers,
-        cache,
-        &_attention[id]});
+    const size_t sub = _storage->objects_per_page(layer);
+    auto view = std::make_unique<KVPageTableView>();
+    view->page_tokens = read_mapping.page_tokens;
+    view->context_capacity = _cfg.max_tokens_per_sequence;
+    view->tokens_per_head = _cfg.tokens_per_head;
+    view->layers = _cfg.layers;
+    view->cache = cache;
+    view->attention = &_attention[id];
+    view->kv_heads = sub;
+    if (sub == 1) {
+        view->ids = storage_ids;
+    } else {
+        auto seq_it = _sequences.find(id);
+        if (seq_it == _sequences.end() || layer >= seq_it->second.size())
+            return invalid();
+        const auto &layer_ids = seq_it->second[layer];
+        const size_t n_pages = read_mapping.k.size();
+        if (n_pages * sub > layer_ids.size())
+            return invalid();
+        view->owned_ids.assign(layer_ids.begin(), layer_ids.begin() + static_cast<std::ptrdiff_t>(n_pages * sub));
+        for (size_t p = 0; p < n_pages; ++p) {
+            for (size_t h = 1; h < sub; ++h) {
+                auto r = acquire_extra_object(access, view->owned_ids[p * sub + h], layer);
+                if (!r)
+                    return r;
+            }
+        }
+        view->ids = view->owned_ids;
+    }
+    access.pages = std::move(view);
     return {};
 }

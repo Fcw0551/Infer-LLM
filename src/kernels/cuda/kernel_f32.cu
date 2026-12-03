@@ -737,14 +737,211 @@ namespace CUDA_F32
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
         }
 
+        // ==================== 2. Quest 分页 CUDA 核函数（按执行管线顺序） ====================
+
+        // 核函数 0a：竖切模式写分发 —— 将上游 [head_dim, kv_heads, count] 按 (token, kv_head) 分散写到各 head 目标区
+        // page_dsts[p_rel * kv_heads + h] 指向该页起始位置 p_begin = max(begin, p * page_size) 对应的 GPU 槽或暂存区起点
+        __global__ void scatter_kv_heads(const float *src, float *const *page_dsts, int first_page,
+                                         int begin, int kv_heads, int head_dim, int page_size)
+        {
+            const int t = blockIdx.x;
+            const int h = blockIdx.y;
+            const int pos = begin + t;
+            const int p = pos / page_size;
+            const int p_begin = max(begin, p * page_size);
+            float *dst = page_dsts[(p - first_page) * kv_heads + h];
+            if (!dst)
+                return;
+            const float *s = src + (size_t(t) * kv_heads + h) * head_dim;
+            float *d = dst + size_t(pos - p_begin) * head_dim;
+            for (int i = threadIdx.x; i < head_dim; i += blockDim.x)
+                d[i] = s[i];
+        }
+
+        // 核函数 0b：竖切模式兜底聚集 —— 将分散在各 head 槽/暂存区的区间拼回连续 [head_dim, kv_heads, count]
+        __global__ void gather_kv_heads(const float *const *page_srcs, float *dst, int first_page,
+                                        int begin, int kv_heads, int head_dim, int page_size)
+        {
+            const int t = blockIdx.x;
+            const int h = blockIdx.y;
+            const int pos = begin + t;
+            const int p = pos / page_size;
+            const int p_begin = max(begin, p * page_size);
+            const float *src = page_srcs[(p - first_page) * kv_heads + h];
+            if (!src)
+                return;
+            const float *s = src + size_t(pos - p_begin) * head_dim;
+            float *d = dst + (size_t(t) * kv_heads + h) * head_dim;
+            for (int i = threadIdx.x; i < head_dim; i += blockDim.x)
+                d[i] = s[i];
+        }
+
         // 按页切分读写连续 token 区间 [begin, begin + count)（compute_cpy_quest 写新 KV、兜底补摘要与超容兜底共用）：
         // - write_to_cache=true ：写入 KV 缓存（把刚算出的连续新 KV device 拆段写入各页）
         // - write_to_cache=false：读出 KV 缓存（把各页历史 KV 拼到连续 GPU 缓冲 device）
         static void transfer(const KVPageTableView &pages, int begin, int count, int stride, bool values, float *device,
-                             bool write_to_cache, cudaStream_t stream)
+                             bool write_to_cache, cudaStream_t stream,
+                             Buffer<float *> *ptr_buf = nullptr, Buffer<float> *stage_buf = nullptr)
         {
+            if (count <= 0)
+                return;
             auto &cache = *pages.cache;                                                // 先把显存共享对象取出来
-            int size = pages.page_tokens ? pages.page_tokens : pages.context_capacity; // 一页多大
+            const int size = pages.page_tokens ? pages.page_tokens : pages.context_capacity; // 一页多大
+            const int sub_heads = static_cast<int>(pages.kv_heads);
+
+            // 竖切模式（每个 kv_head 独立占 64 KiB 槽位）：用单次 Scatter/Gather 核函数替代按页循环拷贝
+            if (sub_heads > 1)
+            {
+                const int head_dim = stride / sub_heads;
+                const int first_page = begin / size;
+                const int last_page = (begin + count - 1) / size;
+                const int n_pages_span = last_page - first_page + 1;
+                const size_t total_entries = size_t(n_pages_span) * size_t(sub_heads);
+
+                // 若调用方未提供复用缓冲（如兜底路径），则使用局部作用域缓冲并在返回前同步
+                Buffer<float *> local_ptrs;
+                Buffer<float> local_stage;
+                const bool use_local = (!ptr_buf || !stage_buf);
+                auto &ptrs = use_local ? local_ptrs : *ptr_buf;
+                auto &stage = use_local ? local_stage : *stage_buf;
+
+                if (write_to_cache)
+                {
+                    struct PendingD2H {
+                        size_t entry = 0;
+                        float *host = nullptr;
+                        size_t stage_offset = 0;
+                        size_t bytes = 0;
+                    };
+                    std::vector<float *> host_ptrs(total_entries, nullptr);
+                    std::vector<PendingD2H> pending_d2h;
+                    size_t stage_floats = 0;
+
+                    for (int p = first_page; p <= last_page; ++p)
+                    {
+                        const int p_begin = std::max(begin, p * size);
+                        const int p_end = std::min(begin + count, (p + 1) * size);
+                        const int off = p_begin % size;
+                        const int n = p_end - p_begin;
+                        for (int h = 0; h < sub_heads; ++h)
+                        {
+                            const size_t entry = size_t(p - first_page) * size_t(sub_heads) + size_t(h);
+                            const auto id = pages.ids[size_t(p) * size_t(sub_heads) + size_t(h)];
+                            auto &obj = cache.objects.at(id);
+                            if (!obj.k)
+                            {
+                                // GPU-only 对象：Scatter 核函数直接写进该 head 槽位，零暂存、零 D2H
+                                auto slot_it = cache.resident.find(id);
+                                if (slot_it == cache.resident.end())
+                                    throw cudaErrorInvalidValue;
+                                auto &slot = cache.slots[slot_it->second];
+                                host_ptrs[entry] = (values ? cache.slot_values(slot_it->second) : cache.slot_keys(slot_it->second)) + size_t(off) * head_dim;
+                                if (values)
+                                    slot.valid_v = std::max(slot.valid_v, off + n);
+                                else
+                                    slot.valid_k = std::max(slot.valid_k, off + n);
+                                slot.valid = std::min(slot.valid_k, slot.valid_v);
+                            }
+                            else
+                            {
+                                // 带 CPU 后备对象：先让 Scatter 写进连续暂存区，再每 head 一次连续 D2H 写穿主机
+                                auto slot_it = cache.resident.find(id);
+                                if (slot_it != cache.resident.end() && off < cache.slots[slot_it->second].valid)
+                                {
+                                    checked(cudaStreamSynchronize(cache.copy_stream));
+                                    cache.slots[slot_it->second].valid = off;
+                                    cache.slots[slot_it->second].valid_k = off;
+                                    cache.slots[slot_it->second].valid_v = off;
+                                }
+                                float *host_dst = (values ? obj.v : obj.k) + size_t(off) * head_dim;
+                                pending_d2h.push_back(PendingD2H{entry, host_dst, stage_floats, size_t(n) * head_dim * sizeof(float)});
+                                stage_floats += size_t(n) * head_dim;
+                            }
+                        }
+                    }
+
+                    // 若复用缓冲需要扩容，先同步 stream 避免释放仍在使用的旧设备指针
+                    if (!use_local && (total_entries > ptrs.capacity || stage_floats > stage.capacity))
+                        checked(cudaStreamSynchronize(stream));
+                    ptrs.reserve(total_entries);
+                    if (stage_floats > 0)
+                    {
+                        stage.reserve(stage_floats);
+                        for (const auto &op : pending_d2h)
+                            host_ptrs[op.entry] = stage.ptr + op.stage_offset;
+                    }
+                    checked(cudaMemcpyAsync(ptrs.ptr, host_ptrs.data(), total_entries * sizeof(float *), cudaMemcpyHostToDevice, stream));
+                    scatter_kv_heads<<<dim3(static_cast<unsigned>(count), static_cast<unsigned>(sub_heads)), 128, 0, stream>>>(
+                        device, ptrs.ptr, first_page, begin, sub_heads, head_dim, size);
+                    checked(cudaGetLastError());
+                    for (const auto &op : pending_d2h)
+                        checked(cudaMemcpyAsync(op.host, stage.ptr + op.stage_offset, op.bytes, cudaMemcpyDeviceToHost, stream));
+                    if (use_local)
+                        checked(cudaStreamSynchronize(stream));
+                    return;
+                }
+                else
+                {
+                    // 兜底读聚集：把各 head 的 GPU 槽或 CPU 后备统一聚合成连续 [head_dim, kv_heads, count]
+                    struct PendingH2D {
+                        size_t entry = 0;
+                        const float *host = nullptr;
+                        size_t stage_offset = 0;
+                        size_t bytes = 0;
+                    };
+                    std::vector<const float *> host_ptrs(total_entries, nullptr);
+                    std::vector<PendingH2D> pending_h2d;
+                    size_t stage_floats = 0;
+
+                    for (int p = first_page; p <= last_page; ++p)
+                    {
+                        const int p_begin = std::max(begin, p * size);
+                        const int p_end = std::min(begin + count, (p + 1) * size);
+                        const int off = p_begin % size;
+                        const int n = p_end - p_begin;
+                        for (int h = 0; h < sub_heads; ++h)
+                        {
+                            const size_t entry = size_t(p - first_page) * size_t(sub_heads) + size_t(h);
+                            const auto id = pages.ids[size_t(p) * size_t(sub_heads) + size_t(h)];
+                            const auto &obj = cache.objects.at(id);
+                            if (!obj.k)
+                            {
+                                auto slot_it = cache.resident.find(id);
+                                if (slot_it == cache.resident.end())
+                                    throw cudaErrorInvalidValue;
+                                host_ptrs[entry] = (values ? cache.slot_values(slot_it->second) : cache.slot_keys(slot_it->second)) + size_t(off) * head_dim;
+                            }
+                            else
+                            {
+                                const float *host_src = (values ? obj.v : obj.k) + size_t(off) * head_dim;
+                                pending_h2d.push_back(PendingH2D{entry, host_src, stage_floats, size_t(n) * head_dim * sizeof(float)});
+                                stage_floats += size_t(n) * head_dim;
+                            }
+                        }
+                    }
+
+                    if (!use_local && (total_entries > ptrs.capacity || stage_floats > stage.capacity))
+                        checked(cudaStreamSynchronize(stream));
+                    ptrs.reserve(total_entries);
+                    if (stage_floats > 0)
+                    {
+                        stage.reserve(stage_floats);
+                        for (const auto &op : pending_h2d)
+                        {
+                            host_ptrs[op.entry] = stage.ptr + op.stage_offset;
+                            checked(cudaMemcpyAsync(stage.ptr + op.stage_offset, op.host, op.bytes, cudaMemcpyHostToDevice, stream));
+                        }
+                    }
+                    checked(cudaMemcpyAsync(ptrs.ptr, host_ptrs.data(), total_entries * sizeof(float *), cudaMemcpyHostToDevice, stream));
+                    gather_kv_heads<<<dim3(static_cast<unsigned>(count), static_cast<unsigned>(sub_heads)), 128, 0, stream>>>(
+                        const_cast<const float *const *>(ptrs.ptr), device, first_page, begin, sub_heads, head_dim, size);
+                    checked(cudaGetLastError());
+                    if (use_local)
+                        checked(cudaStreamSynchronize(stream));
+                    return;
+                }
+            }
+
             while (count)
             {
                 int offset = begin % size;         // 页内偏移
@@ -804,8 +1001,6 @@ namespace CUDA_F32
             }
         }
 
-        // ==================== 2. Quest 分页 CUDA 核函数（按执行管线顺序） ====================
-
         // 核函数 1：Quest 建摘要 —— 对新增连续 Key 区间 [begin, end) 按页增量更新逐维最小值 low / 最大值 high
         // 支持单次 launch 跨多页并行（grid = last_page - first_page + 1）
         __global__ void summarize(const float *k, float *low, float *high, int begin, int end, int width, int size)
@@ -849,11 +1044,11 @@ namespace CUDA_F32
         }
 
         // 核函数 3：分页 Score —— 通过槽位表 slots[s_h * map_stride + page] 查物理 Key（未选中页 slot < 0 填 -inf）
-        // - Prefill 全量分页：传 1D 页表且 map_stride = 0（所有 head 共享整层槽位表）
-        // - Decode  稀疏分页：传 2D 页表且 map_stride = pages（每个 query head 独立稀疏掩码）
+        // - slot_heads == n_heads_kv：整层打包 512 KiB 槽位（按 kv_head 偏移）
+        // - slot_heads == 1         ：按 kv_head 竖切 64 KiB 槽位（槽内仅 1 个 head，无跨头步长）
         template <int BLOCK_SIZE>
         __global__ void score_quest(const float *q_base, const float *k_base, float *scores,
-                                    int64_t n_tokens_q, int64_t n_tokens_kv, int64_t n_heads, int64_t n_heads_kv,
+                                    int64_t n_tokens_q, int64_t n_tokens_kv, int64_t n_heads, int64_t slot_heads,
                                     int64_t head_dim, int64_t group_size, int64_t n_past, float scale,
                                     int64_t window, int64_t sink, const int *slots, int map_stride, int page_size)
         {
@@ -883,9 +1078,10 @@ namespace CUDA_F32
             }
             // 单槽内部 [K | V] 连续排布，第 slot 槽的 K 位于 slot * 2 * page_size 起
             const int64_t phys_token = int64_t(slot) * 2 * page_size + s_x % page_size;
+            const int64_t slot_kvh = slot_heads == 1 ? 0 : kv_head;
 
             const float *q_start = q_base + s_y * head_dim * n_heads + s_h * head_dim;
-            const float *k_start = k_base + phys_token * head_dim * n_heads_kv + kv_head * head_dim;
+            const float *k_start = k_base + (phys_token * slot_heads + slot_kvh) * head_dim;
 
             __shared__ float sums[BLOCK_SIZE];
             float local_sum = 0.0f;
@@ -905,10 +1101,10 @@ namespace CUDA_F32
         }
 
         // 核函数 4：分页 Softmax + V 加权求和 —— 外层按页遍历，整页跳过未选中页（slot < 0）
-        // 与 score_quest 一致，通过 map_stride 同时支持 Prefill（0）与 Decode（pages）
+        // 与 score_quest 一致，通过 map_stride 同时支持 Prefill 与 Decode，通过 slot_heads 兼容整层与竖切模式
         template <int BLOCK_SIZE>
         __global__ void softmax_quest(float *scores_base, float *dst_base, const float *v_base,
-                                      int64_t n_heads, int64_t n_heads_kv, int64_t head_dim,
+                                      int64_t n_heads, int64_t slot_heads, int64_t head_dim,
                                       int64_t n_tokens_q, int64_t n_tokens_kv, int64_t group_size,
                                       const int *slots, int map_stride, int page_size)
         {
@@ -956,6 +1152,7 @@ namespace CUDA_F32
             const int64_t q_head = row / n_tokens_q;
             const int64_t q_token = row % n_tokens_q;
             const int64_t kv_head = q_head / group_size;
+            const int64_t slot_kvh = slot_heads == 1 ? 0 : kv_head;
             const int pages = (n_tokens_kv + page_size - 1) / page_size;
             float *out = dst_base + (q_token * n_heads + q_head) * head_dim;
 
@@ -974,7 +1171,7 @@ namespace CUDA_F32
                     for (int64_t k = k_begin; k < k_end; ++k)
                     {
                         const int64_t token = slot_token_base + (k - k_begin);
-                        const int64_t offset = (token * n_heads_kv + kv_head) * head_dim + d;
+                        const int64_t offset = (token * slot_heads + slot_kvh) * head_dim + d;
                         acc += scores[k] * v_base[offset];
                     }
                 }
@@ -985,7 +1182,7 @@ namespace CUDA_F32
         // 统一启动分页 Attention（Prefill 与 Decode 共用）：连续发射 score_quest 与 softmax_quest
         static void launch_paged_attention(const float *q, const ObjectCache &cache, float *scores, float *out,
                                            const int *slot_map, int map_stride, int n_tokens_q, int n_tokens_kv,
-                                           int heads, int kv_heads, int dim, float scale, int page_size,
+                                           int heads, int kv_heads, int slot_heads, int dim, float scale, int page_size,
                                            const AttnParams &params, cudaStream_t stream)
         {
             const int64_t score_grid = int64_t(heads) * n_tokens_q * n_tokens_kv;
@@ -993,12 +1190,12 @@ namespace CUDA_F32
             if (score_grid > std::numeric_limits<int>::max() || softmax_grid > std::numeric_limits<int>::max())
                 throw cudaErrorInvalidConfiguration;
             score_quest<32><<<static_cast<unsigned>(score_grid), 32, 0, stream>>>(
-                q, cache.kv_ptr, scores, n_tokens_q, n_tokens_kv, heads, kv_heads, dim,
+                q, cache.kv_ptr, scores, n_tokens_q, n_tokens_kv, heads, slot_heads, dim,
                 heads / kv_heads, params.n_ctx, scale, params.sliding_window, params.attention_sink_tokens,
                 slot_map, map_stride, page_size);
             checked(cudaGetLastError());
             softmax_quest<32><<<static_cast<unsigned>(softmax_grid), 32, 0, stream>>>(
-                scores, out, cache.kv_ptr, heads, kv_heads, dim, n_tokens_q, n_tokens_kv,
+                scores, out, cache.kv_ptr, heads, slot_heads, dim, n_tokens_q, n_tokens_kv,
                 heads / kv_heads, slot_map, map_stride, page_size);
             checked(cudaGetLastError());
         }
@@ -1018,7 +1215,9 @@ namespace CUDA_F32
         Buffer<float> ranks_buffer;     // Decode 逐头打分结果缓冲 [heads, pages]
         Buffer<float> scores_buffer;    // Decode 与中小规模 Prefill 复用的分数矩阵缓冲
         Buffer<float> summary_k;        // 仅兜底补建摘要时暂存单页 Key（最多 1 页）
-        Buffer<int> map_buffer;         // GPU 槽位映射表（Prefill: [pages]；Decode: [heads, pages]）
+        Buffer<int> map_buffer;         // GPU 槽位映射表（Prefill: [pages] 或 [heads, pages]；Decode: [heads, pages]）
+        Buffer<float *> scatter_ptrs;   // 竖切模式写入时复用的设备指针表
+        Buffer<float> scatter_stage;    // 竖切模式写穿 CPU 时复用的轻量转置暂存区
 
         // ---------- 路径 A：写新 K 时顺手在 GPU 原地更新 Quest 摘要（零额外 D2D / H2D） ----------
         //
@@ -1095,8 +1294,12 @@ namespace CUDA_F32
         {
             auto &cache = *view.cache;
             const int size = static_cast<int>(view.page_tokens ? view.page_tokens : view.context_capacity);
+            const int sub_heads = static_cast<int>(view.kv_heads);
             const int width = kv_heads * dim;
+            const int obj_width = sub_heads > 1 ? dim : width;
+            const int slot_heads = sub_heads > 1 ? 1 : kv_heads;
             const int pages = 1 + (n_tokens_kv - 1) / size;
+            const size_t total_objs = size_t(pages) * size_t(sub_heads);
 
             auto notify_prefill_prefetch = [&] {
                 if (view.page_tokens && view.layers > 0)
@@ -1105,12 +1308,12 @@ namespace CUDA_F32
                         .current_layer = static_cast<std::size_t>(layer),
                         .total_layers = view.layers,
                         .is_prefill = true,
-                    }, width);
+                    }, obj_width);
             };
 
-            // 单层总页数超过显存槽位上限时，退回临时连续缓冲兜底（算完立刻释放）
-            if (size <= 0 || size_t(size) * width != cache.slot_elements || cache.slots.empty() ||
-                static_cast<size_t>(pages) > cache.slots.size())
+            // 单层总对象数超过显存槽位上限时，退回临时连续缓冲兜底（算完立刻释放）
+            if (size <= 0 || size_t(size) * obj_width != cache.slot_elements || cache.slots.empty() ||
+                total_objs > cache.slots.size())
             {
                 cudaError_t err = prefill_dense_fallback(view, q, out, n_tokens_q, n_tokens_kv, heads, kv_heads, dim, scale, params, stream);
                 if (err == cudaSuccess)
@@ -1121,20 +1324,42 @@ namespace CUDA_F32
             // 1. 等待本轮 compute_cpy_quest 新写入的 K/V 完成，再由 copy_stream 按需补齐缺页
             checked(cudaStreamSynchronize(stream));
 
-            std::set<ObjectCache::Id> pinned;
+            std::unordered_set<ObjectCache::Id> pinned;
+            pinned.reserve(total_objs * 2 + 8);
+            for (size_t i = 0; i < total_objs; ++i)
+                pinned.insert(view.ids[i]);
             for (int page = 0; page < pages; ++page)
-                pinned.insert(view.ids[page]);
-            for (int page = 0; page < pages; ++page)
-                cache.load(view.ids[page], std::min(size, n_tokens_kv - page * size), width, pinned, false);
+            {
+                const int toks = std::min(size, n_tokens_kv - page * size);
+                for (int h = 0; h < sub_heads; ++h)
+                    cache.load(view.ids[size_t(page) * sub_heads + h], toks, obj_width, pinned, false);
+            }
 
-            // 2. 生成 1D 页表 [pages]（所有 query head 共享）并拷入 GPU
-            std::vector<int> table(pages);
-            for (int page = 0; page < pages; ++page)
-                table[page] = cache.resident.at(view.ids[page]);
+            // 2. 生成页表并拷入 GPU（整层模式 1D [pages], map_stride=0；竖切模式 2D [heads, pages], map_stride=pages）
+            int map_stride = 0;
+            std::vector<int> table;
+            if (sub_heads == 1)
+            {
+                table.resize(pages);
+                for (int page = 0; page < pages; ++page)
+                    table[page] = cache.resident.at(view.ids[page]);
+            }
+            else
+            {
+                const int group_size = heads / kv_heads;
+                map_stride = pages;
+                table.resize(size_t(heads) * size_t(pages));
+                for (int head = 0; head < heads; ++head)
+                {
+                    const int kvh = head / group_size;
+                    for (int page = 0; page < pages; ++page)
+                        table[size_t(head) * pages + page] = cache.resident.at(view.ids[size_t(page) * sub_heads + kvh]);
+                }
+            }
             map_buffer.reserve(table.size());
             checked(cudaMemcpyAsync(map_buffer.ptr, table.data(), table.size() * sizeof(int), cudaMemcpyHostToDevice, stream));
 
-            // 3. 等待 copy_stream 搬运完成，在显存槽位池上直接执行全量分页 Attention（map_stride = 0）
+            // 3. 等待 copy_stream 搬运完成，在显存槽位池上直接执行全量分页 Attention
             wait_copy_stream(cache);
 
             const size_t score_count = size_t(heads) * n_tokens_q * n_tokens_kv;
@@ -1151,8 +1376,8 @@ namespace CUDA_F32
                 scores_ptr = temp_scores.ptr;
             }
 
-            launch_paged_attention(q, cache, scores_ptr, out, map_buffer.ptr, 0,
-                                   n_tokens_q, n_tokens_kv, heads, kv_heads, dim, scale, size, params, stream);
+            launch_paged_attention(q, cache, scores_ptr, out, map_buffer.ptr, map_stride,
+                                   n_tokens_q, n_tokens_kv, heads, kv_heads, slot_heads, dim, scale, size, params, stream);
             checked(cudaStreamSynchronize(stream));
 
             // 4. 通知 KVPrefetchPolicy 本层 Prefill 结束（由策略决定是否在末层预热第 0 层）
@@ -1188,9 +1413,13 @@ namespace CUDA_F32
         {
             auto &cache = *view.cache;
             const int size = static_cast<int>(view.page_tokens), width = kv_heads * dim;
+            const int sub_heads = static_cast<int>(view.kv_heads);
+            const int obj_width = sub_heads > 1 ? dim : width;
+            const int slot_heads = sub_heads > 1 ? 1 : kv_heads;
+            const int group_size = heads / kv_heads;
             const int budget = view.tokens_per_head;
             if (size <= 0 || budget < size || budget % size || !view.layers ||
-                size_t(size) * width != cache.slot_elements || cache.slots.empty())
+                size_t(size) * obj_width != cache.slot_elements || cache.slots.empty())
                 throw cudaErrorInvalidValue;
             const int pages = 1 + (length - 1) / size;
 
@@ -1201,20 +1430,35 @@ namespace CUDA_F32
 
             // 2. 逐 query head 打分并选出 Top-limit 页（内部同步 stream：保证前层算完、新 KV 写稳且 ranks 可读）
             std::vector<int> table;
-            std::map<int, std::uint16_t> required_votes;
-            select_pages(q, h, pages, heads, kv_heads, dim, std::min(pages, budget / size), table, required_votes, stream);
+            std::vector<std::uint16_t> required_votes;
+            select_pages(q, h, pages, heads, kv_heads, sub_heads, dim, std::min(pages, budget / size), table, required_votes, stream);
 
-            // 3. 锁定本层全部需求页（禁止互相驱逐），按需加载并生成 (head, page) -> slot 映射表
-            std::set<ObjectCache::Id> pinned;
-            for (const auto &[page, votes] : required_votes)
-                pinned.insert(view.ids[page]);
+            // 3. 锁定本层全部需求对象（禁止互相驱逐），按需加载并生成 (head, page) -> slot 映射表
+            std::unordered_set<ObjectCache::Id> pinned;
+            pinned.reserve(size_t(pages) * size_t(sub_heads) * 2 + 8);
+            for (size_t idx = 0; idx < required_votes.size(); ++idx)
+                if (required_votes[idx])
+                    pinned.insert(view.ids[idx]);
             if (pinned.size() > cache.slots.size())
                 throw cudaErrorMemoryAllocation;
-            for (const auto &[page, votes] : required_votes)
-                cache.load(view.ids[page], std::min(size, length - page * size), width, pinned, false);
-            for (int i = 0; i < heads * pages; ++i)
-                if (table[i] >= 0)
-                    table[i] = cache.resident.at(view.ids[i % pages]);
+            for (int page = 0; page < pages; ++page)
+            {
+                const int toks = std::min(size, length - page * size);
+                for (int sh = 0; sh < sub_heads; ++sh)
+                {
+                    const size_t idx = size_t(page) * sub_heads + sh;
+                    if (required_votes[idx])
+                        cache.load(view.ids[idx], toks, obj_width, pinned, false);
+                }
+            }
+            for (int head = 0; head < heads; ++head)
+            {
+                const int h_slot = sub_heads > 1 ? head / group_size : 0;
+                int *row = table.data() + size_t(head) * pages;
+                for (int page = 0; page < pages; ++page)
+                    if (row[page] >= 0)
+                        row[page] = cache.resident.at(view.ids[size_t(page) * sub_heads + h_slot]);
+            }
 
             map_buffer.reserve(table.size());
             scores_buffer.reserve(size_t(heads) * length);
@@ -1223,10 +1467,10 @@ namespace CUDA_F32
             // 4. 等待 copy_stream 搬运完成，异步发射稀疏分页 Attention（不阻塞等待 stream，与后续 O-proj/FFN 及下层预取流水重叠）
             wait_copy_stream(cache);
             launch_paged_attention(q, cache, scores_buffer.ptr, out, map_buffer.ptr, pages,
-                                   1, length, heads, kv_heads, dim, scale, size, params, stream);
+                                   1, length, heads, kv_heads, slot_heads, dim, scale, size, params, stream);
 
             // 5. 上报本层完整页选块观测，并继续锁住本层 pinned 集合交由 KVPrefetchPolicy 异步预取下一层
-            report_and_prefetch(cache, view, layer, length, size, width, required_votes, pinned, stream);
+            report_and_prefetch(cache, view, layer, length, size, obj_width, sub_heads, required_votes, pinned, stream);
             return cudaSuccess;
         }
 
@@ -1248,21 +1492,24 @@ namespace CUDA_F32
                 const int offset = pos % size;
                 const int n = std::min(length - pos, size - offset);
                 const int end = pos + n;
-                const auto id = view.ids[page];
 
                 const float *k_src = nullptr;
-                auto slot_it = cache.resident.find(id);
-                if (slot_it != cache.resident.end() && cache.slots[slot_it->second].valid_k >= offset + n)
+                if (view.kv_heads == 1)
                 {
-                    // 带主机后备的对象由 copy_stream 填充，读前需同步 copy_stream；纯 GPU 对象就在 stream 上写入，免同步
-                    if (cache.objects.at(id).k != nullptr)
-                        wait_copy_stream(cache);
-                    k_src = cache.slot_keys(slot_it->second) + size_t(offset) * width;
+                    const auto id = view.ids[page];
+                    auto slot_it = cache.resident.find(id);
+                    if (slot_it != cache.resident.end() && cache.slots[slot_it->second].valid_k >= offset + n)
+                    {
+                        // 带主机后备的对象由 copy_stream 填充，读前需同步 copy_stream；纯 GPU 对象就在 stream 上写入，免同步
+                        if (cache.objects.at(id).k != nullptr)
+                            wait_copy_stream(cache);
+                        k_src = cache.slot_keys(slot_it->second) + size_t(offset) * width;
+                    }
                 }
-                else
+                if (!k_src)
                 {
                     summary_k.reserve(size_t(size) * width);
-                    transfer(view, pos, n, width, false, summary_k.ptr, false, stream);
+                    transfer(view, pos, n, width, false, summary_k.ptr, false, stream, &scatter_ptrs, &scatter_stage);
                     k_src = summary_k.ptr;
                 }
                 summarize<<<1, 256, 0, stream>>>(k_src, h.low.ptr, h.high.ptr, pos, end, width, size);
@@ -1272,9 +1519,9 @@ namespace CUDA_F32
             h.summarized = length;
         }
 
-        // 子步骤 2：逐 query head 打分并挑出 Top-limit 页（强制必选尾页 pages-1），输出 2D 页表初值与整层需求页及多头投票数
-        void select_pages(const float *q, const History &h, int pages, int heads, int kv_heads, int dim, int limit,
-                          std::vector<int> &table, std::map<int, std::uint16_t> &required_votes, cudaStream_t stream)
+        // 子步骤 2：逐 query head 打分并挑出 Top-limit 页（强制必选尾页 pages-1），输出 2D 页表初值与扁平对象投票数组
+        void select_pages(const float *q, const History &h, int pages, int heads, int kv_heads, int sub_heads, int dim, int limit,
+                          std::vector<int> &table, std::vector<std::uint16_t> &required_votes, cudaStream_t stream)
         {
             std::vector<float> ranks(heads * pages);
             if (pages > limit)
@@ -1286,8 +1533,9 @@ namespace CUDA_F32
             }
             checked(cudaStreamSynchronize(stream)); // 始终同步 stream：既等前层读完与 ranks 就绪，也确保 compute_cpy_quest 写入完成
 
-            table.assign(heads * pages, -1);
-            required_votes.clear();
+            const int group_size = heads / kv_heads;
+            table.assign(size_t(heads) * pages, -1);
+            required_votes.assign(size_t(pages) * sub_heads, 0);
             for (int head = 0; head < heads; ++head)
             {
                 std::vector<int> order(pages);
@@ -1300,29 +1548,32 @@ namespace CUDA_F32
                         if (a == pages - 1 || b == pages - 1) return a == pages - 1 && a != b;
                         return row[a] == row[b] ? a < b : row[a] > row[b]; });
                 }
+                const int h_slot = sub_heads > 1 ? head / group_size : 0;
                 for (int i = 0; i < limit; ++i)
                 {
-                    table[head * pages + order[i]] = 0;
-                    ++required_votes[order[i]];
+                    const int p = order[i];
+                    table[size_t(head) * pages + p] = 0;
+                    ++required_votes[size_t(p) * sub_heads + h_slot];
                 }
             }
         }
 
-        // 子步骤 3：将本层选中的完整历史页（含多头投票数）上报给 KVPrefetchPolicy，
+        // 子步骤 3：将本层选中的完整历史对象（含多头投票数）上报给 KVPrefetchPolicy，
         // 并携带当前层仍在读的 pinned 槽位集合触发异步预取（槽位够装两层时零阻塞同步，只踢 L-1/L-2 等旧层）
-        void report_and_prefetch(ObjectCache &cache, const KVPageTableView &view, int layer, int length, int size, int width,
-                                 const std::map<int, std::uint16_t> &required_votes,
-                                 const std::set<ObjectCache::Id> &active_pinned, cudaStream_t stream) const
+        void report_and_prefetch(ObjectCache &cache, const KVPageTableView &view, int layer, int length, int size, int obj_width,
+                                 int sub_heads, const std::vector<std::uint16_t> &required_votes,
+                                 const std::unordered_set<ObjectCache::Id> &active_pinned, cudaStream_t stream) const
         {
             if (!cache.prefetch)
                 return;
 
             std::vector<KVBlockSelection> full_blocks;
-            full_blocks.reserve(required_votes.size());
             const int full_page_count = length / size;
-            for (const auto &[page, votes] : required_votes)
-                if (page < full_page_count)
-                    full_blocks.push_back(KVBlockSelection{view.ids[page], votes});
+            const size_t full_obj_count = size_t(full_page_count) * size_t(sub_heads);
+            full_blocks.reserve(full_obj_count);
+            for (size_t idx = 0; idx < full_obj_count; ++idx)
+                if (required_votes[idx])
+                    full_blocks.push_back(KVBlockSelection{view.ids[idx], required_votes[idx]});
 
             const std::uint64_t seq_key = sequence_key();
             cache.observe_access(KVAccessObservation{
@@ -1338,7 +1589,7 @@ namespace CUDA_F32
                 .current_layer = static_cast<std::size_t>(layer),
                 .total_layers = view.layers,
                 .is_prefill = false,
-            }, width, &active_pinned, stream);
+            }, obj_width, &active_pinned, stream);
         }
     };
 
@@ -1366,7 +1617,17 @@ namespace CUDA_F32
             const int width = static_cast<int>(dst->dims[0] * dst->dims[1]);
             float *src_data = static_cast<float *>(src->data);
 
-            transfer(*params.pages, begin, count, width, params.values, src_data, true, stream);
+            Buffer<float *> *ptr_buf = nullptr;
+            Buffer<float> *stage_buf = nullptr;
+            if (params.pages->kv_heads > 1 && params.pages->attention)
+            {
+                auto &state = *params.pages->attention;
+                if (!state)
+                    state = std::make_shared<KVAttentionState>();
+                ptr_buf = &state->scatter_ptrs;
+                stage_buf = &state->scatter_stage;
+            }
+            transfer(*params.pages, begin, count, width, params.values, src_data, true, stream, ptr_buf, stage_buf);
             // 如果是k的话，此时直接用gpu上的新k原地建摘要
             if (!params.values)
                 KVAttentionState::summarize_on_write(*params.pages, dst->layer, src_data, begin, count, width, stream);
@@ -1412,8 +1673,10 @@ namespace CUDA_F32
         {
             const auto &view = *p.pages;
             const auto size = view.page_tokens ? view.page_tokens : view.context_capacity;
+            const size_t expected_pages = size ? (1 + (size_t(n_tokens_kv) - 1) / size) : 0;
             if (!size || n_tokens_kv <= 0 || size_t(n_tokens_kv) > view.context_capacity ||
-                view.ids.size() != 1 + (size_t(n_tokens_kv) - 1) / size)
+                !view.kv_heads || (view.kv_heads != 1 && view.kv_heads != size_t(n_heads_kv)) ||
+                view.ids.size() != expected_pages * view.kv_heads)
                 return cudaErrorInvalidValue;
 
             auto &state = *view.attention;
@@ -1426,8 +1689,7 @@ namespace CUDA_F32
 
 #ifdef INFERLLM_QUEST_EXPERIMENT
             if (n_tokens_q == 1 && !quest_probe::block_size)
-                return KVAttentionState::prefill_dense_fallback(
-                    view, q_base, dst_base, n_tokens_q, n_tokens_kv, n_heads, n_heads_kv, head_dim, scale, p, stream);
+                return state->prefill(view, q_base, dst_base, n_tokens_q, n_tokens_kv, n_heads, n_heads_kv, head_dim, scale, src1->layer, p, stream);
 #endif
             if (n_tokens_q == 1 && view.page_tokens)
                 return state->decode(view, q_base, dst_base, n_tokens_kv, n_heads, n_heads_kv, head_dim, scale, src1->layer, p, stream);
@@ -1448,7 +1710,14 @@ namespace CUDA_F32
         if (*p.pages->attention)
             (*p.pages->attention)->history.clear();
         cache->resident.clear();
+        cache->global_unhit.clear();
+        cache->global_hit.clear();
+        for (auto &l : cache->layer_unhit) l.clear();
+        for (auto &l : cache->layer_hit) l.clear();
         std::fill(cache->slots.begin(), cache->slots.end(), Slot{});
+        cache->free_slots.clear();
+        for (size_t i = cache->slots.size(); i > 0; --i)
+            cache->free_slots.push_back(static_cast<int>(i - 1));
         return failed;
     }
 

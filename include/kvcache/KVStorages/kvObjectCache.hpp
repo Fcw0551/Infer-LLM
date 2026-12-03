@@ -8,8 +8,9 @@
 
 #ifdef INFERLLM_WITH_CUDA
 #include <cuda_runtime_api.h>
-#include <map>
-#include <set>
+#include <list>
+#include <unordered_map>
+#include <unordered_set>
 #endif
 
 // 统计此缓存从主机向 GPU 搬运的 K/V 数据量，以及计算等待复制完成的时间
@@ -59,6 +60,10 @@ namespace CUDA_F32
         unsigned long long touched = 0; // 最近一次真实访问逻辑序号（投机预取不更新，保持为 0）
         unsigned long long admitted = 0;// 入池逻辑序号（供 FIFO 或 LRU 平局兜底）
         bool exclusive_owner = false;   // true 表示全系统仅此 GPU 槽位存有数据（驱逐/落盘前必须 D2H 写回 CPU）
+        std::list<int>::iterator global_it{}; // O(1) 全局驱逐链表节点
+        std::list<int>::iterator layer_it{};  // O(1) 按层分桶驱逐链表节点
+        bool in_hit_list = false;             // true=位于 hit 链表，false=位于 unhit 链表
+        bool in_evict_lists = false;          // true=当前已挂入驱逐索引链表
     };
 
     // 各层共享的物理对象缓存：按 StorageId 寻址，不感知 token 坐标或逻辑页号
@@ -86,9 +91,14 @@ namespace CUDA_F32
         std::size_t total_layers = 0;                         // 模型总层数（供 Layer-Dist 计算循环层距）
         size_t slot_elements = 0;                             // 单个槽位单份 K（或 V）的 float 元素数 = block_tokens * width
         size_t host_bytes = 0;                                // 当前所有 CPU 锁页后备对象占用的总字节数（不含纯 GPU 与磁盘 mmap）
-        std::map<Id, Backing> objects{};                      // 表 1：StorageId -> CPU/磁盘后备地址
-        std::map<Id, int> resident{};                         // 表 2：StorageId -> 当前驻留的 GPU 槽位下标（反查表）
+        std::unordered_map<Id, Backing> objects{};            // 表 1：StorageId -> CPU/磁盘后备地址（O(1) 哈希表）
+        std::unordered_map<Id, int> resident{};               // 表 2：StorageId -> 当前驻留的 GPU 槽位下标（O(1) 反查表）
         std::vector<Slot> slots{};                            // 表 3：GPU 槽位数组 [0 .. slot_count-1]
+        std::vector<int> free_slots{};                        // O(1) 空槽栈
+        std::list<int> global_unhit{};                        // O(1) 全局未命中投机预取槽队列（FIFO）
+        std::list<int> global_hit{};                          // O(1) 全局已命中槽队列（LRU）
+        std::vector<std::list<int>> layer_unhit{};            // O(1) 按层分桶未命中队列（供 Layer-Dist 快速驱逐）
+        std::vector<std::list<int>> layer_hit{};              // O(1) 按层分桶已命中队列（供 Layer-Dist 快速驱逐）
         float *kv_ptr = nullptr;                              // 连续 GPU 显存，按槽交错存放 [Slot0: K|V, Slot1: K|V, ...]
         cudaStream_t copy_stream = nullptr;                   // 独立异步复制流（用于 H2D/D2H 与主计算流并发重叠）
         KVTransferStats stats{};                              // 累计按需/预取 H2D 字节数与复制流等待时间
@@ -119,17 +129,20 @@ namespace CUDA_F32
         bool register_gpu_object(Id id, void **out_k, void **out_v, std::size_t layer = 0) noexcept;
         // 登记一个新 StorageId 和它的 CPU K/V 源地址，后续按需加载或预取时使用
         void register_host_object(Id id, void *k, void *v, std::size_t layer = 0);
-        int select_eviction_slot(const std::set<Id> &pinned, std::size_t current_layer = 0) const;
+        int select_eviction_slot(const std::unordered_set<Id> &pinned, std::size_t current_layer = 0) const;
+        void track_slot_insert(int index, bool is_hit);
+        void track_slot_touch(int index) noexcept;
+        void track_slot_remove(int index) noexcept;
         void writeback_slot(int index);
         void *alloc_host_buf(size_t bytes);
         void free_host_buf(void *p) noexcept;
 
         // 3. 运行期按需加载与投机预取
-        void load(Id id, int tokens, int width, const std::set<Id> &pinned, bool speculative);
+        void load(Id id, int tokens, int width, const std::unordered_set<Id> &pinned, bool speculative);
         void observe_access(const KVAccessObservation &observation);
         // active_pinned：当前计算流仍在读取的槽位集合（如第 L 层），只要总容量装得下就合并锁定、避免阻塞等待 compute_stream
         std::size_t run_prefetch(const KVPrefetchContext &context, int width,
-                                 const std::set<Id> *active_pinned = nullptr,
+                                 const std::unordered_set<Id> *active_pinned = nullptr,
                                  cudaStream_t compute_stream = nullptr);
 
         // 4. 复制流同步、后备地址管理与 L2 预算查询

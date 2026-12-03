@@ -44,6 +44,9 @@ public:
 
     // 提供共享的物理对象缓存；直接驻留在计算 backend 时返回空
     virtual CUDA_F32::ObjectCache* object_cache() const noexcept { return nullptr; }
+
+    // 单个逻辑页拆分为多少个独立存储对象（1=整层打包；>1=按 kv_head 竖切）
+    virtual std::size_t objects_per_page(std::size_t /*layer*/) const noexcept { return 1; }
     
     // 初始化
     virtual std::expected<void, std::error_code> init(std::span<const KVLayerSpec> layers, std::span<Backend *const> backend_layer) = 0;

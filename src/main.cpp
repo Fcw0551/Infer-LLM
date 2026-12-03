@@ -15,41 +15,50 @@
 #include <cuda_runtime_api.h>
 int main(int argc, char** argv){
     //--kv=resident     默认模式，KV 全量常驻 GPU
-    //--kv=demand 	    CPU 按块保存 KV，GPU 按需加载 Quest 选中的块，默认 LRU 驱逐
+    //--kv=demand 	    分块卸载按需加载（默认 Layer-Dist 驱逐 + 64 KiB 按 kv_head 竖切）
     //--kv=prefetch     在相同块池上，按预取策略提前加载下一层预计使用的完整块
-    //--kv-eviction=lru|layer-dist  驱逐策略：lru（默认）或 layer-dist（层距循环驱逐）
+    //--kv-eviction=layer-dist|lru  驱逐策略：layer-dist（默认）或 lru
+    //--kv-split-heads / --no-kv-split-heads  是否按 kv_head 竖切（默认开启，单槽 64 KiB）
     std::string_view kv_mode = "--kv=resident";
-    std::string_view kv_eviction = "lru";
+    std::string_view kv_eviction = "layer-dist";
     std::string disk_dir;
+    bool kv_split_heads = true;
+    bool split_flag_set = false;
     bool kv_mode_set = false;
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg(argv[i]);
         if (arg == "--kv=resident" || arg == "--kv=demand" || arg == "--kv=prefetch") {
             if (kv_mode_set) {
-                std::cerr << "usage: inferllm_main [--kv=resident|--kv=demand|--kv=prefetch] [--kv-eviction=lru|--kv-eviction=layer-dist] [--kv-disk-dir=DIR]\n";
+                std::cerr << "usage: inferllm_main [--kv=resident|--kv=demand|--kv=prefetch] [--kv-eviction=layer-dist|--kv-eviction=lru] [--kv-split-heads|--no-kv-split-heads] [--kv-disk-dir=DIR]\n";
                 return 1;
             }
             kv_mode = arg;
             kv_mode_set = true;
+        } else if (arg == "--kv-split-heads") {
+            kv_split_heads = true;
+            split_flag_set = true;
+        } else if (arg == "--no-kv-split-heads") {
+            kv_split_heads = false;
+            split_flag_set = true;
         } else if (arg.starts_with("--kv-eviction=")) {
             kv_eviction = arg.substr(14);
             if (kv_eviction != "lru" && kv_eviction != "layer-dist") {
-                std::cerr << "usage: inferllm_main [--kv=resident|--kv=demand|--kv=prefetch] [--kv-eviction=lru|--kv-eviction=layer-dist] [--kv-disk-dir=DIR]\n";
+                std::cerr << "usage: inferllm_main [--kv=resident|--kv=demand|--kv=prefetch] [--kv-eviction=layer-dist|--kv-eviction=lru] [--kv-split-heads|--no-kv-split-heads] [--kv-disk-dir=DIR]\n";
                 return 1;
             }
         } else if (arg.starts_with("--kv-disk-dir=")) {
             disk_dir = std::string(arg.substr(14));
             if (disk_dir.empty()) {
-                std::cerr << "usage: inferllm_main [--kv=resident|--kv=demand|--kv=prefetch] [--kv-eviction=lru|--kv-eviction=layer-dist] [--kv-disk-dir=DIR]\n";
+                std::cerr << "usage: inferllm_main [--kv=resident|--kv=demand|--kv=prefetch] [--kv-eviction=layer-dist|--kv-eviction=lru] [--kv-split-heads|--no-kv-split-heads] [--kv-disk-dir=DIR]\n";
                 return 1;
             }
         } else {
-            std::cerr << "usage: inferllm_main [--kv=resident|--kv=demand|--kv=prefetch] [--kv-eviction=lru|--kv-eviction=layer-dist] [--kv-disk-dir=DIR]\n";
+            std::cerr << "usage: inferllm_main [--kv=resident|--kv=demand|--kv=prefetch] [--kv-eviction=layer-dist|--kv-eviction=lru] [--kv-split-heads|--no-kv-split-heads] [--kv-disk-dir=DIR]\n";
             return 1;
         }
     }
-    if (!disk_dir.empty() && kv_mode == "--kv=resident") {
-        std::cerr << "usage: inferllm_main [--kv=resident|--kv=demand|--kv=prefetch] [--kv-eviction=lru|--kv-eviction=layer-dist] [--kv-disk-dir=DIR]\n";
+    if ((!disk_dir.empty() || split_flag_set) && kv_mode == "--kv=resident") {
+        std::cerr << "usage: inferllm_main [--kv=resident|--kv=demand|--kv=prefetch] [--kv-eviction=layer-dist|--kv-eviction=lru] [--kv-split-heads|--no-kv-split-heads] [--kv-disk-dir=DIR]\n";
         return 1;
     }
     // ----------------------------- 后端模块 --------------------------------------------
@@ -230,7 +239,7 @@ int main(int argc, char** argv){
                 : std::unique_ptr<KVPrefetchPolicy>(std::make_unique<NoKVPrefetchPolicy>());
         
         strategy = std::make_unique<BlockKVStrategy>(std::make_unique<CudaCacheKVStorage>(
-            CudaCacheKVStorageConfig{.host_backend=cpu_backend.get(), .disk_directory=disk_dir},
+            CudaCacheKVStorageConfig{.host_backend=cpu_backend.get(), .disk_directory=disk_dir, .split_kv_heads=kv_split_heads},
             std::move(eviction_policy),
             std::move(prefetch_policy)));       // 底层 CudaCacheKVStorage 通过 Backend 分配内存并管理对象与策略
 #else

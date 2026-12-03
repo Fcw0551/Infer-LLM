@@ -79,6 +79,21 @@ std::expected<void, std::error_code> KVStrategy::release_layer(KVLayerAccess& ac
     return {};
 }
 
+std::expected<void, std::error_code> KVStrategy::acquire_extra_object(KVLayerAccess& access, StorageId id, std::size_t layer) {
+    if (!_storage)
+        return std::unexpected(std::make_error_code(std::errc::invalid_argument));
+    auto acquired = _storage->acquire(id, layer);
+    if (!acquired)
+        return std::unexpected(acquired.error());
+    try {
+        access._storage_ids.push_back(id);
+    } catch (...) {
+        _storage->release_access(id);
+        throw;
+    }
+    return {};
+}
+
 // 映射解析和视图构造复用原 Manager 实现
 std::expected<KVRangeAccess, std::error_code> KVStrategy::make_KVRangeAccess(const KVMapping& mapping, TokenRange range, std::size_t layer,std::unordered_map<StorageId, KVStorageObject>& objects, KVLayerAccess& access) {
     // 校验

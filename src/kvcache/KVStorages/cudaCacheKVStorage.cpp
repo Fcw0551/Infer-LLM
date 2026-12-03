@@ -85,7 +85,9 @@ std::expected<StorageId, std::error_code> CudaCacheKVStorage::alloc(std::size_t 
     // 池子建好后单对象 token 规格已锁死，传错大小直接报错，绝不静默清空重建
     if (_impl->slot_tokens && tokens != _impl->slot_tokens)
         return error(std::errc::invalid_argument);
-    const size_t width = _layers[layer].n_kv_heads * _layers[layer].k_head_dim; // 单个token有多大
+    const size_t width = _config.split_kv_heads
+        ? _layers[layer].k_head_dim
+        : _layers[layer].n_kv_heads * _layers[layer].k_head_dim; // 单个对象内单个 token 有多大（竖切时仅 1 个 KV head）
     if (tokens > INT_MAX / width || !_next_storage_id)
         return error(std::errc::value_too_large);
     // 计算单槽元素数与需要多少字节
@@ -264,7 +266,9 @@ std::expected<void, std::error_code> CudaCacheKVStorage::persist_impl(StorageId 
     auto &object = state.object;
     _impl->pool->wait_copies();// 等待此缓存复制流中已提交的搬运完成
 
-    const size_t width = _layers[state.layer].n_kv_heads * _layers[state.layer].k_head_dim;
+    const size_t width = _config.split_kv_heads
+        ? _layers[state.layer].k_head_dim
+        : _layers[state.layer].n_kv_heads * _layers[state.layer].k_head_dim;
     const size_t half = object.capacity_tokens * width * sizeof(float);
     auto disk_it = _impl->disk_slots.find(id);
     const bool already_on_disk = (disk_it != _impl->disk_slots.end());
@@ -337,7 +341,9 @@ std::expected<void, std::error_code> CudaCacheKVStorage::evict(StorageId id){
 std::expected<std::size_t, std::error_code> CudaCacheKVStorage::prefetch(const KVPrefetchContext &context){
     if (!_impl->pool || !_prefetch || _layers.empty())
         return 0;
-    const int width = static_cast<int>(_layers.front().n_kv_heads * _layers.front().k_head_dim);
+    const int width = static_cast<int>(_config.split_kv_heads
+        ? _layers.front().k_head_dim
+        : _layers.front().n_kv_heads * _layers.front().k_head_dim);
     try {
         return _impl->pool->run_prefetch(context, width);
     } catch (...) {
@@ -368,6 +374,10 @@ void CudaCacheKVStorage::destroy_object(StorageId id) noexcept{
 
 CUDA_F32::ObjectCache *CudaCacheKVStorage::object_cache() const noexcept{
     return _impl->pool.get();
+}
+
+std::size_t CudaCacheKVStorage::objects_per_page(std::size_t layer) const noexcept{
+    return (_config.split_kv_heads && layer < _layers.size()) ? _layers[layer].n_kv_heads : 1;
 }
 
 KVTransferStats CudaCacheKVStorage::stats() const noexcept{
@@ -407,6 +417,9 @@ std::expected<std::size_t, std::error_code> CudaCacheKVStorage::prefetch(const K
 void CudaCacheKVStorage::destroy_object(StorageId) noexcept {}
 CUDA_F32::ObjectCache *CudaCacheKVStorage::object_cache() const noexcept { 
     return nullptr; 
+}
+std::size_t CudaCacheKVStorage::objects_per_page(std::size_t) const noexcept {
+    return 1;
 }
 KVTransferStats CudaCacheKVStorage::stats() const noexcept { 
     return {}; 

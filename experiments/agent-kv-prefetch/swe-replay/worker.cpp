@@ -44,12 +44,14 @@ int main(int argc, char** argv) try {
     if (mode != "reference" && mode != "resident") {
         if (mode != "demand" && mode != "prefetch") throw std::runtime_error("invalid KV_MODE");
         size_t mib = std::stoul(std::getenv("KV_MIB") ? std::getenv("KV_MIB") : "448");
-        const std::string eviction_name = std::getenv("KV_EVICTION") ? std::getenv("KV_EVICTION") : "lru";
+        const std::string eviction_name = std::getenv("KV_EVICTION") ? std::getenv("KV_EVICTION") : "layer-dist";
         if (eviction_name != "lru" && eviction_name != "layer-dist" && eviction_name != "layer_dist")
             throw std::runtime_error("invalid KV_EVICTION");
         const std::string alloc_name = std::getenv("KV_FIRST_ALLOC") ? std::getenv("KV_FIRST_ALLOC") : "gpu";
         if (alloc_name != "gpu" && alloc_name != "cpu")
             throw std::runtime_error("invalid KV_FIRST_ALLOC");
+        const std::string split_env = std::getenv("KV_SPLIT_HEADS") ? std::getenv("KV_SPLIT_HEADS") : "1";
+        const bool split_heads = (split_env == "1" || split_env == "true" || split_env == "on");
         std::unique_ptr<KVEvictionPolicy> eviction_policy =
             (eviction_name == "layer-dist" || eviction_name == "layer_dist")
                 ? std::unique_ptr<KVEvictionPolicy>(std::make_unique<LayerDistKVEvictionPolicy>())
@@ -62,6 +64,7 @@ int main(int argc, char** argv) try {
             .host_backend = cpu.get(),
             .gpu_bytes = mib << 20,
             .first_alloc = alloc_name == "cpu" ? KVFristAllocPlacement::CPU : KVFristAllocPlacement::LayerBackend,
+            .split_kv_heads = split_heads,
         };
         auto owner = std::make_unique<CudaCacheKVStorage>(
             std::move(cfg), std::move(eviction_policy), std::move(prefetch_policy));

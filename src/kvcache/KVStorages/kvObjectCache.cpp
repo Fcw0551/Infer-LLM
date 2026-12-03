@@ -65,6 +65,15 @@ namespace CUDA_F32
             checked(cudaMalloc(reinterpret_cast<void **>(&kv_ptr), total_bytes));
         }
         slots.assign(count, {});    // 初始化槽位
+        free_slots.clear();
+        free_slots.reserve(count);
+        for (size_t i = count; i > 0; --i)
+            free_slots.push_back(static_cast<int>(i - 1));
+        global_unhit.clear();
+        global_hit.clear();
+        layer_unhit.assign(total_layers, {});
+        layer_hit.assign(total_layers, {});
+        resident.reserve(count * 2 + 16);
         slot_elements = elements;   // 初始化一个槽的单份 K（或 V）元素个数
     }
 
@@ -91,24 +100,61 @@ namespace CUDA_F32
 
     // ---------------- 2. 对象登记 / 首次 GPU 开槽及其子函数（register_gpu_object → select_eviction_slot → writeback_slot → alloc/free_host_buf） ----------------
 
+    void ObjectCache::track_slot_insert(int index, bool is_hit){
+        auto &slot = slots[index];
+        auto &glist = is_hit ? global_hit : global_unhit;
+        glist.push_back(index);
+        slot.global_it = std::prev(glist.end());
+        if (slot.layer < layer_hit.size()) {
+            auto &llist = is_hit ? layer_hit[slot.layer] : layer_unhit[slot.layer];
+            llist.push_back(index);
+            slot.layer_it = std::prev(llist.end());
+        }
+        slot.in_hit_list = is_hit;
+        slot.in_evict_lists = true;
+    }
+
+    void ObjectCache::track_slot_touch(int index) noexcept{
+        auto &slot = slots[index];
+        if (!slot.in_evict_lists)
+            return;
+        if (slot.in_hit_list) {
+            global_hit.splice(global_hit.end(), global_hit, slot.global_it);
+            if (slot.layer < layer_hit.size())
+                layer_hit[slot.layer].splice(layer_hit[slot.layer].end(), layer_hit[slot.layer], slot.layer_it);
+        } else {
+            global_hit.splice(global_hit.end(), global_unhit, slot.global_it);
+            if (slot.layer < layer_hit.size())
+                layer_hit[slot.layer].splice(layer_hit[slot.layer].end(), layer_unhit[slot.layer], slot.layer_it);
+            slot.in_hit_list = true;
+        }
+    }
+
+    void ObjectCache::track_slot_remove(int index) noexcept{
+        auto &slot = slots[index];
+        if (!slot.in_evict_lists)
+            return;
+        (slot.in_hit_list ? global_hit : global_unhit).erase(slot.global_it);
+        if (slot.layer < layer_hit.size())
+            (slot.in_hit_list ? layer_hit[slot.layer] : layer_unhit[slot.layer]).erase(slot.layer_it);
+        slot.in_evict_lists = false;
+    }
+
     // 【首次】 直接在 GPU 槽位开辟对象（供 first_alloc=LayerBackend 调用，不预先申请 CPU 锁页内存）
     bool ObjectCache::register_gpu_object(Id id, void **out_k, void **out_v, std::size_t layer) noexcept{
         try{
             if (slots.empty() || !slot_elements)
                 return false;
             int index = -1;
-            // 先扫 slots 找空槽位
-            for (int i = 0; i < static_cast<int>(slots.size()); ++i){
-                // 如果是空槽（即id==0的），记录一下i
-                if (!slots[i].id){
-                    index = i;
-                    break;
-                }
+            // O(1) 从空槽栈弹出空槽位
+            if (!free_slots.empty()){
+                index = free_slots.back();
+                free_slots.pop_back();
             }
             // 如果 i<0 说明没找到空槽
             if (index < 0){
-                // 按照驱逐策略把一个空槽踢出去
-                static const std::set<Id> empty_pinned;
+                // 按照驱逐策略把一个槽踢出去
+                static const std::unordered_set<Id> empty_pinned;
                 index = select_eviction_slot(empty_pinned, layer);
             }
             // 如果还是小于0，还是没有空位置能够让出来，交给上层处理
@@ -120,6 +166,7 @@ namespace CUDA_F32
                 // 如果只有gpu常驻，那就写回cpu
                 if (slots[index].exclusive_owner)
                     writeback_slot(index);
+                track_slot_remove(index);
                 resident.erase(slots[index].id);
             }
             // 更新信息即可
@@ -128,6 +175,7 @@ namespace CUDA_F32
             objects.emplace(id, Backing{nullptr, nullptr, false, now, adm, layer});
             slots[index] = Slot{.id = id, .layer = layer, .valid = 0, .valid_k = 0, .valid_v = 0, .touched = now, .admitted = adm, .exclusive_owner = true}; // 首次所以为true
             resident.emplace(id, index);
+            track_slot_insert(index, /*is_hit=*/true);
             *out_k = slot_keys(index);
             *out_v = slot_values(index);
             return true;
@@ -146,59 +194,66 @@ namespace CUDA_F32
     }
 
     // 槽位满时构造非 pinned 候选快照，委托注入的 KVEvictionPolicy 选择淘汰槽位
-    int ObjectCache::select_eviction_slot(const std::set<Id> &pinned, std::size_t current_layer) const{
+    // 对内置 LayerDistKVEvictionPolicy 与 LRUKVEvictionPolicy 使用等价的 O(1) 分桶链表快路径（支撑 64 KiB 竖切 7,168+ 槽位）
+    int ObjectCache::select_eviction_slot(const std::unordered_set<Id> &pinned, std::size_t current_layer) const{
+        auto first_unpinned = [&](const std::list<int> &lst) -> int {
+            for (int idx : lst)
+                if (!pinned.contains(slots[idx].id))
+                    return idx;
+            return -1;
+        };
 
-        // // Storage 提供的只读快照；策略不接触 backend、内存地址或使用计数
-        // // candidates 已按目标设备过滤，且均可安全驱逐
-        // struct KVEvictionCandidate
-        // {
-        //     StorageId id = kInvalidStorageId;
-        //     std::size_t layer = 0;
-        //     std::size_t resident_bytes = 0;
-        //     std::size_t writeback_bytes = 0;
-        //     std::uint64_t last_access_order = 0;
-        //     std::uint64_t admission_order = 0;
-        // };
-
-        // 如果有驱逐策略
-        if (eviction){
-            // 创建一个候选者数组先
-            std::vector<KVEvictionCandidate> candidates;
-            candidates.reserve(slots.size());
-            const std::size_t slot_bytes = 2 * sizeof(float) * slot_elements; //计算单槽总字节数（包含kv）
-
-            // 挑选候选者
-            for (const auto &slot : slots){
-                // 不是空槽，且没有被pinned
-                if (slot.id && !pinned.contains(slot.id)){
-                    candidates.push_back(KVEvictionCandidate{
-                        .id = slot.id,
-                        .resident_bytes = slot_bytes,
-                        .writeback_bytes = slot.exclusive_owner ? slot_bytes : 0, // 唯一副本需写回，有备份则为 0
-                        .last_access_order = slot.touched,
-                        .admission_order = slot.admitted,
-                        .layer = slot.layer,
-                    });
+        // 快路径 1：Layer-Dist 循环层距驱逐（与 LayerDistKVEvictionPolicy::select_victim 严格等价）
+        if (total_layers > 0 && eviction && dynamic_cast<const LayerDistKVEvictionPolicy *>(eviction)){
+            const std::size_t cur = current_layer % total_layers;
+            for (std::size_t step = 0; step < total_layers; ++step){
+                const std::size_t cl = (cur + total_layers - step) % total_layers;
+                if (!layer_unhit[cl].empty()){
+                    if (int idx = first_unpinned(layer_unhit[cl]); idx >= 0)
+                        return idx;
                 }
-            }
-            // 把候选者与当前层上下文传入驱逐策略，挑选出来一个
-            const KVEvictionContext ctx{.current_layer = current_layer, .total_layers = total_layers};
-            if (auto victim = eviction->select_victim(candidates, ctx)){
-                auto it = resident.find(*victim);
-                if (it != resident.end())
-                    return it->second;  // 返回槽位下标
+                if (!layer_hit[cl].empty()){
+                    if (int idx = first_unpinned(layer_hit[cl]); idx >= 0)
+                        return idx;
+                }
             }
             return -1;
         }
-        // 未注入策略时兜底使用最简 LRU
-        int index = -1;
-        for (int i = 0; i < static_cast<int>(slots.size()); ++i)
-        {
-            const auto &slot = slots[i];
-            if (!pinned.contains(slot.id) && (index < 0 || slot.touched < slots[index].touched))
-                index = i;
+
+        // 快路径 2：LRU 驱逐（与 LRUKVEvictionPolicy::select_victim 严格等价）
+        if (!eviction || dynamic_cast<const LRUKVEvictionPolicy *>(eviction)){
+            if (int idx = first_unpinned(global_unhit); idx >= 0)
+                return idx;
+            return first_unpinned(global_hit);
         }
-        return index;
+
+        // 通用兜底路径：支持任意自定义 KVEvictionPolicy 子类
+        std::vector<KVEvictionCandidate> candidates;
+        candidates.reserve(slots.size());
+        const std::size_t slot_bytes = 2 * sizeof(float) * slot_elements; //计算单槽总字节数（包含kv）
+
+        // 挑选候选者
+        for (const auto &slot : slots){
+            // 不是空槽，且没有被pinned
+            if (slot.id && !pinned.contains(slot.id)){
+                candidates.push_back(KVEvictionCandidate{
+                    .id = slot.id,
+                    .resident_bytes = slot_bytes,
+                    .writeback_bytes = slot.exclusive_owner ? slot_bytes : 0, // 唯一副本需写回，有备份则为 0
+                    .last_access_order = slot.touched,
+                    .admission_order = slot.admitted,
+                    .layer = slot.layer,
+                });
+            }
+        }
+        // 把候选者与当前层上下文传入驱逐策略，挑选出来一个
+        const KVEvictionContext ctx{.current_layer = current_layer, .total_layers = total_layers};
+        if (auto victim = eviction->select_victim(candidates, ctx)){
+            auto it = resident.find(*victim);
+            if (it != resident.end())
+                return it->second;  // 返回槽位下标
+        }
+        return -1;
     }
 
     // 将仅驻留 GPU 的 exclusive_owner 槽位写回 CPU 锁页内存（驱逐或 persist 落盘前调用）
@@ -252,22 +307,20 @@ namespace CUDA_F32
 
     // 将指定 StorageId 的前 tokens 个 token 加载进 GPU 槽位（pinned 集合内对象本次禁止驱逐）
     // speculative=false 表示真实按需加载；true 表示后台投机预取
-    void ObjectCache::load(Id id, int tokens, int width, const std::set<Id> &pinned, bool speculative){
+    void ObjectCache::load(Id id, int tokens, int width, const std::unordered_set<Id> &pinned, bool speculative){
         auto &source = objects.at(id);
         auto found = resident.find(id);
         int index = -1;
+        bool newly_inserted = false;
         if (found != resident.end())
             index = found->second; // 已驻留 GPU：直接复用原槽位
         else
         {
-            // 1. 优先找空槽位
-            for (int i = 0; i < static_cast<int>(slots.size()); ++i)
+            // 1. O(1) 优先从空槽栈取空槽位
+            if (!free_slots.empty())
             {
-                if (!slots[i].id)
-                {
-                    index = i;
-                    break;
-                }
+                index = free_slots.back();
+                free_slots.pop_back();
             }
             // 2. 无空槽则按驱逐策略选受害者（以本次加载对象所属层作为 current_layer）
             if (index < 0)
@@ -279,10 +332,12 @@ namespace CUDA_F32
             {
                 if (slots[index].exclusive_owner)
                     writeback_slot(index);
+                track_slot_remove(index);
                 resident.erase(slots[index].id);
             }
             slots[index] = Slot{.id = id, .layer = source.layer, .valid = 0, .valid_k = 0, .valid_v = 0, .touched = 0, .admitted = ++admit_clock, .exclusive_owner = false};
             resident.emplace(id, index);
+            newly_inserted = true;
         }
         auto &slot = slots[index];
         // 只有真实按需访问才推进 LRU 访问次序；投机预取保持 touched=0，猜错时最先淘汰
@@ -291,6 +346,10 @@ namespace CUDA_F32
             slot.touched = ++clock;
             source.last_access = slot.touched;
         }
+        if (newly_inserted)
+            track_slot_insert(index, /*is_hit=*/!speculative);
+        else if (!speculative)
+            track_slot_touch(index);
         // 仅增量拷贝 [slot.valid, tokens) 到 GPU 槽位（GPU-only 且已写入时 source.k==nullptr，跳过）
         if (tokens > slot.valid && source.k != nullptr)
         {
@@ -335,7 +394,7 @@ namespace CUDA_F32
     // 消费注入的 KVPrefetchPolicy 建议，在 copy_stream 上投机加载对象（speculative=true）
     // 当传入 active_pinned（如第 L 层仍在读的槽位）且槽位池能同时装下两层集合时，免去 cudaStreamSynchronize(compute_stream)
     std::size_t ObjectCache::run_prefetch(const KVPrefetchContext &context, int width,
-                                          const std::set<Id> *active_pinned, cudaStream_t compute_stream){
+                                          const std::unordered_set<Id> *active_pinned, cudaStream_t compute_stream){
         if (!prefetch || !slot_elements || width <= 0)
             return 0;
         auto planned = prefetch->plan(context);
@@ -345,7 +404,8 @@ namespace CUDA_F32
         // 去重并过滤非法对象；同时记录哪些块已在 GPU 且有效，避免无谓拷贝与同步
         std::vector<KVPrefetchRequest> valid_planned;
         valid_planned.reserve(planned.size());
-        std::set<Id> planned_ids;
+        std::unordered_set<Id> planned_ids;
+        planned_ids.reserve(planned.size() * 2 + 8);
         bool has_missing = false;
         for (const auto &req : planned)
         {
@@ -369,14 +429,18 @@ namespace CUDA_F32
         }
 
         // 优先合并锁定「下一层计划集 ∪ 当前层正在读的 active_pinned」，驱逐时天然只踢已算完的 L-1 / L-2 等旧层
-        std::set<Id> pinned = planned_ids;
+        std::unordered_set<Id> pinned = std::move(planned_ids);
         if (active_pinned && !active_pinned->empty())
         {
-            std::set<Id> combined = planned_ids;
-            combined.insert(active_pinned->begin(), active_pinned->end());
-            if (combined.size() <= slots.size())
+            // 先估算并集规模：若放得下则直接原地并入，避免二次拷贝
+            std::size_t extra = 0;
+            for (Id id : *active_pinned)
+                if (!pinned.contains(id))
+                    ++extra;
+            if (pinned.size() + extra <= slots.size())
             {
-                pinned = std::move(combined);
+                pinned.reserve(pinned.size() + extra);
+                pinned.insert(active_pinned->begin(), active_pinned->end());
             }
             else if (compute_stream)
             {
@@ -497,7 +561,10 @@ namespace CUDA_F32
         auto it = resident.find(id);
         if (it != resident.end())
         {
-            slots[it->second] = {};
+            const int idx = it->second;
+            track_slot_remove(idx);
+            slots[idx] = {};
+            free_slots.push_back(idx);
             resident.erase(it);
         }
     }
