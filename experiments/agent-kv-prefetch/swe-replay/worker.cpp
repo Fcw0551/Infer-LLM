@@ -41,7 +41,7 @@ int main(int argc, char** argv) try {
 #ifdef INFERLLM_QUEST_OFFLOAD
     CudaCacheKVStorage* blocks = nullptr;
     const std::string mode = std::getenv("KV_MODE") ? std::getenv("KV_MODE") : "reference";
-    if (mode != "reference") {
+    if (mode != "reference" && mode != "resident") {
         if (mode != "demand" && mode != "prefetch") throw std::runtime_error("invalid KV_MODE");
         size_t mib = std::stoul(std::getenv("KV_MIB") ? std::getenv("KV_MIB") : "448");
         const std::string eviction_name = std::getenv("KV_EVICTION") ? std::getenv("KV_EVICTION") : "lru";
@@ -113,7 +113,12 @@ int main(int argc, char** argv) try {
             runner.evaluate({input.begin() + start, input.begin() + end}, false);
             start = end;
         }
+#ifdef INFERLLM_QUEST_OFFLOAD
+        if (mode != "resident")
+            CUDA_F32::quest_experiment_configure(nullptr, nullptr, block, budget);
+#else
         CUDA_F32::quest_experiment_configure(nullptr, nullptr, block, budget);
+#endif
 #ifdef INFERLLM_QUEST_OFFLOAD
         auto run = [&](int32_t token) {
             std::vector<float> logits;

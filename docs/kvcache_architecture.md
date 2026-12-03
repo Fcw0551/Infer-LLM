@@ -19,19 +19,19 @@ flowchart TD
 
     subgraph Strategy["逻辑分页层 (唯一感知 block / page)"]
         BlockStrat["BlockKVStrategy (页表: Seq -> Layer -> StorageId列表)"]
-        AttnState["KVAttentionState (Quest 摘要 low/high + previous 选块历史)"]
+        AttnState["KVAttentionState (Quest 摘要 low/high + 算子缓冲)"]
         PageView["KVPageTableView (单层借用视图)"]
     end
 
     subgraph Storage["存储与策略层 (零 block 概念, 只管 StorageId)"]
         CudaStore["CudaCacheKVStorage (L1/L2/L3 协调, seal / persist / evict / prefetch)"]
-        EvictPol["KVEvictionPolicy (LRU 等, L1 与 L2 共用)"]
-        PrefPol["KVPrefetchPolicy (NextAccess / NoPrefetch)"]
+        EvictPol["KVEvictionPolicy (LRU / Layer-Dist 循环层距, L1 与 L2 共用)"]
+        PrefPol["KVPrefetchPolicy (HistoryWindow / NextAccess / NoPrefetch)"]
         DiskPool["DiskPool (匿名临时文件 mmap 槽位池)"]
     end
 
     subgraph Runtime["物理对象池与 F32 CUDA 算子"]
-        ObjCache["ObjectCache (keys_ptr / values_ptr + objects / slots / resident + copy_stream)"]
+        ObjCache["ObjectCache (单块连续 kv_ptr [Slot: K|V] + objects / slots / resident + copy_stream)"]
         DenseOp["kernel_f32.cu 全量算子 (compute_cpy / compute_flash_attn)"]
         QuestOp["kernel_f32.cu Quest 算子 (compute_cpy_quest / compute_flash_attn_quest)"]
     end
@@ -170,9 +170,9 @@ flowchart LR
     subgraph L1_Evict["L1 驱逐: GPU 槽位 -> CPU 锁页"]
         T1["触发: register_gpu_object 或 load 槽位满"]
         F1["过滤: 排除本层 required / 本批预取 pinned 集合"]
-        C1["构造快照: resident_bytes / writeback_bytes / touched / admitted"]
-        P1["KVEvictionPolicy::select_victim"]
-        A1["exclusive_owner 才 writeback_slot D2H, 否则直接覆盖"]
+        C1["构造快照: resident_bytes / writeback_bytes / touched / admitted / layer"]
+        P1["KVEvictionPolicy::select_victim(candidates, KVEvictionContext{cur_layer, total_layers})"]
+        A1["exclusive_owner 才 writeback_slot 单次连续 D2H, 否则直接覆盖"]
         T1 --> F1 --> C1 --> P1 --> A1
     end
 
